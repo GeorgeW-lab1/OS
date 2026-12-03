@@ -1054,10 +1054,7 @@ extern "C" void kernel_main(uint32_t magic, uint32_t multiboot_addr) {
     }
     if (current_directory_cluster) {
         wm.load_desktop_items();
-        if (extract_busybox_to_filesystem())
-            wm.print_to_focused("BusyBox: saved to FAT32.\n");
-        else
-            wm.print_to_focused("BusyBox: ramdisk empty or write failed.\n");
+
         if (extract_hello_to_filesystem())
             wm.print_to_focused("hello: saved to FAT32.\n");
 

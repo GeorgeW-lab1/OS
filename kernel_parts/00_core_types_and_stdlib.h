@@ -153,35 +153,9 @@ bool fat32_init();
 // that the identifiers decay to pointers without needing &.
 // Using scalar uint8_t and then taking & also resolves, but treating a
 // linker label as a single-byte object is undefined behaviour in C++.
-extern "C" uint8_t ramdisk_start[];
-extern "C" uint8_t ramdisk_end[];
+
 extern "C" uint8_t hello_start[];
 extern "C" uint8_t hello_end[];
-
-bool extract_busybox_to_filesystem() {
-    uint8_t* start = ramdisk_start;
-    uint8_t* end   = ramdisk_end;
-    if (end <= start) return false;
-    uint32_t size  = (uint32_t)(end - start);
-    // Sanity: must be a plausible ELF (>= 52 bytes), not absurdly large.
-    if (size < 52 || size > 8 * 1024 * 1024) {
-        return false;
-    }
-    // Check ELF magic before writing to avoid storing garbage on disk.
-    if (start[0] != 0x7f || start[1] != 'E' ||
-        start[2] != 'L'  || start[3] != 'F') {
-        return false;
-    }
-    // If a "busybox" file already exists with the right size, skip the write
-    // to save time on repeated boots.
-    fat_dir_entry_t existing;
-    uint32_t esec = 0, eoff = 0;
-    if (fat32_find_entry("busybox", &existing, &esec, &eoff) == 0) {
-        if (existing.file_size == size) return true;  // already current
-    }
-    int result = fat32_write_file("busybox", start, size);
-    return (result == 0);
-}
 
 // Write the embedded hello test ELF to FAT32 as "hello".
 // Same shape as extract_busybox_to_filesystem.
