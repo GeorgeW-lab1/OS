@@ -60,6 +60,7 @@ qemu-system-i386 -M q35 -m 2048M -vga std \
     -device ide-cd,drive=cd0,bus=ahci.0 \
     -device ide-hd,drive=disk0,bus=ahci.1 \
     -boot d
+    -nic user,model=e1000
 ```
 
 ---
