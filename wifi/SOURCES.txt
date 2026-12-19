@@ -1,0 +1,6 @@
+Kernel driver source: https://github.com/lwfinger/rtw88 (master snapshot fetched 2026-12-19 UTC client date)
+Original upstream tarball (before repack): fff3810a3683cc6841f7b344ea8c308274e6162f6a33a07482a632c711ab5a74
+Repack: omitted bundled signing keys/certificates and other chipset firmware; added GPL/BSD licenses and the firmware license.
+Firmware: https://gitlab.com/kernel-firmware/linux-firmware/-/raw/main/rtw88/rtw8821c_fw.bin
+Firmware license: https://gitlab.com/kernel-firmware/linux-firmware/-/raw/main/LICENSES/LICENCE.rtlwifi-firmware.txt
+2ef409bc418549fcf294061dd0cae1fc22fd9da79b60524950b25de18732f3f0  wifi/firmware/rtw88/rtw8821c_fw.bin
