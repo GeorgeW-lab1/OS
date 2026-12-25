@@ -1,3 +1,21 @@
+# Wi-Fi settings / browser network update
+
+- New desktop Wi-Fi Settings window, reachable via right-click or
+  `wifi settings`, with real link/IP/mask/gateway/DNS state, Renew DHCP,
+  Test HTTPS (Google certificate-verified GET) and Open Browser.
+- Settings jobs and browser jobs serialize access to the same network
+  worker. DHCP is armed before packet send; responses are validated;
+  link loss removes stale network config, browser retries DHCP when
+  a connected link has no address, and fabricated static fallback removed.
+- Browser explains link/address/route failures. Prior JavaScript/HTTPS
+  browser update preserved. Cookie support is not changed in this update.
+- 32-bit kernel translation unit compiled with minimal standard-header
+  shims, browser ELF rebuilt, host unit tests and mocked Wi-Fi suite
+  passed. Full boot/link, live Google and physical RTL8821CE radio
+  remain unverified. No native board backend is fabricated.
+
+---
+
 # Browser JavaScript / Google HTTPS update
 
 - New freestanding bounded inline JavaScript interpreter, JavaScript demo

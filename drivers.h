@@ -221,6 +221,9 @@ typedef struct {
 #define KNET_ERR_TLS_ENTROPY  (-12)
 #define KNET_ERR_TLS_CLOCK    (-13)
 #define KNET_ERR_TLS_TRANSFER (-14)
+#define KNET_ERR_LINK (-15)
+#define KNET_ERR_ADDRESS (-16)
+#define KNET_ERR_ROUTE (-17)
 
 #define KNET_F_TRUNC   1
 #define KNET_F_TIMEOUT 2

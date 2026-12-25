@@ -1,0 +1,15 @@
+- Readiness and routing state unit tests; DHCP OFFER/ACK packet parser
+  validation (valid, wrong transaction, wrong port, malformed option, missing
+  terminator, wrong MAC); distinct guest and settings I/O scheduler slots: PASS.
+- Browser JS/URL/GET-form/HTTP framing host tests: PASS.
+- Native WPA2/CCMP station vectors and mocked RTL8821CE DMA/firmware tests: PASS.
+- Browser i386 TCC compile and static ELF link: PASS.
+- Entire kernel.cpp 32-bit freestanding translation unit compiled using
+  minimal cstddef/cstdint/cstdarg header shims because multilib C++ headers
+  are absent: PASS. This is not a linked/boot-tested kernel.
+- Native physical wireless association, actual DHCP packets over a NIC,
+  system-QEMU boot and live HTTPS round trip to Google: NOT tested. No
+  system QEMU, mtools, GRUB or physical Wi-Fi adapter in this environment.
+- No new main.iso shipped; rebuild from source as README.md instructs.
+- Wi-Fi via host-assisted QEMU uses the host's normal Wi-Fi settings;
+  no host Wi-Fi changes, credentials or native hardware TX are automated.

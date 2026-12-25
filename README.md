@@ -85,6 +85,16 @@ qemu-system-i386 -M q35 -cpu max -rtc base=utc -m 2048M -vga std \
 `-nic user,model=...` accepts `e1000`, `e1000e` or `rtl8139`. In QEMU user-mode
 networking the guest gets 10.0.2.15 by DHCP; `ping 10.0.2.2` tests the link.
 
+## Wi-Fi and web browser
+
+The desktop right-click menu now includes **Wi-Fi Settings** (terminal:
+`wifi settings`). It uses the kernel network service for DHCP renewal and a
+real HTTPS test to Google, and has an Open Browser button. On a Windows host
+connected to Wi-Fi, launch `wifi\run_via_host_wifi.cmd` after building;
+on Linux use `sh wifi/run_via_host_wifi.sh`. The host Wi-Fi supplies the
+Internet route through QEMU's virtual e1000. Native RTL8821CE radio hardware
+is still detection/driver development only. See [wifi/README.md](wifi/README.md).
+
 ## GUI applications
 
 See [GUI_UPDATE.md](GUI_UPDATE.md). Right-click the desktop to launch the editor, browser or driver kit. `make webdisk` refreshes the applications on an existing disk. The GUI editor uses its toolbar for saving and quitting; the browser supports local HTML, HTTP, and certificate-verified TLS 1.2 HTTPS. Typing a hostname without a scheme defaults to HTTPS. Explicit HTTP remains available. The browser now includes a bounded inline JavaScript subset, a direct Google HTTPS link/search field and basic GET forms. See [WEB.md](WEB.md) for support limits and tests. Live Google compatibility has not been verified.

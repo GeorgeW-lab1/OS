@@ -39,6 +39,8 @@ void WindowManager::execute_context_menu_action(int item_index) {
             launch_terminal_with_command("editf");
         } else if (strcmp(action, "Web Browser") == 0) {
             launch_terminal_with_command("web");
+        } else if (strcmp(action, "Wi-Fi Settings") == 0) {
+            desktop_launch("wifi-settings",&wm);
         } else if (strcmp(action, "Driver Kit") == 0) {
             launch_terminal_with_command("driverkit");
         } else if (strcmp(action, "Paste") == 0) {
@@ -269,6 +271,7 @@ void WindowManager::handle_input(char key, int mx, int my, bool left_down, bool 
             context_menu_items[num_context_menu_items++] = "File Explorer";
             context_menu_items[num_context_menu_items++] = "Text Editor";
             context_menu_items[num_context_menu_items++] = "Web Browser";
+            context_menu_items[num_context_menu_items++] = "Wi-Fi Settings";
             context_menu_items[num_context_menu_items++] = "Driver Kit";
             context_menu_items[num_context_menu_items++] = "Paste";
         }

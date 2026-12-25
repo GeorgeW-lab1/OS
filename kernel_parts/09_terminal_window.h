@@ -886,7 +886,7 @@ void handle_command() {
 					  "  cc <file.c> [out]        -- compile C in-kernel via TCC\n"
 					  "  ifconfig [ip mask [gw]]  -- show / set network config\n"
 					  "  dhcp, arp, ping <host> [n], nslookup <host>  -- networking\n"
-					  "  wifi [probe|leave]      -- RTL8821CE native driver status\n"
+					  "  wifi [settings|status|refresh|test|probe|leave] -- Wi-Fi / network\n"
 					  "  hello                   -- shortcut: bochs hello\n"
 					  "  reset                   -- shortcut: bochs reset\n"
 					  "  (ELF programs can draw graphics -- see bochs_drivers.h's\n"
@@ -1097,7 +1097,10 @@ void handle_command() {
 			}
 		}
 	}
-	else if (net_is_command(command)) {
+	else if (strcmp(command,"wifi")==0 && strcmp(args,"settings")==0) {
+        desktop_launch("wifi-settings",&wm);
+    }
+    else if (net_is_command(command)) {
 		net_run_command(command, args);
 	}
 	else if (strcmp(command, "select_disk") == 0) {
@@ -1633,6 +1636,9 @@ void handle_command() {
     else if (strcmp(command, "monitor")    == 0
           || strcmp(command, "sysmon")     == 0) { desktop_launch("monitor", &wm); }
     else if (strcmp(command, "inspector")  == 0) { desktop_launch("matrix",  &wm); }
+    else if (strcmp(command,"wifi-settings")==0 || strcmp(command,"network")==0) {
+        desktop_launch("wifi-settings",&wm);
+    }
     else if (strcmp(command, "about")      == 0) { desktop_launch("about",   &wm); }
 
     // Fall-through: try to handle 'command' as an ELF file from FAT32.

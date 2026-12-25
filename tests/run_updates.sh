@@ -6,6 +6,8 @@ trap 'rm -rf "$tmp"' EXIT
 gcc -O1 -fno-builtin -Wno-unused-function tests/test_editf.c -o "$tmp/test_editf"
 "$tmp/test_editf"
 sh tests/run_web.sh
+g++ -std=c++17 -O2 tests/test_network_readiness.cpp -o "$tmp/test_network_readiness"
+"$tmp/test_network_readiness"
 g++ -std=c++17 -O2 tests/test_wifi_probe.cpp -o "$tmp/test_wifi"
 "$tmp/test_wifi"
 sh tests/run_wifi_native.sh

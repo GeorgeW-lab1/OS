@@ -1,5 +1,48 @@
 # Realtek RTL8821CE / AzureWave AW-CB304NF
 
+## Wi-Fi / Network Settings and web browser
+
+Open **Wi-Fi Settings** from the desktop right-click menu or enter
+`wifi settings` / `wifi-settings` in the terminal. The panel reports the
+real active interface, link, current IPv4 address, subnet, gateway, DNS and
+address source. An IP address alone is not treated as Internet connectivity.
+
+1. On Windows or Linux, connect to your usual Wi-Fi network using the host's
+   Wi-Fi settings. The guest does not request or store your Wi-Fi password.
+2. Build the OS with `make clean && make -j4`.
+3. On Windows launch `wifi\run_via_host_wifi.cmd`; on Linux launch
+   `sh wifi/run_via_host_wifi.sh`. This starts QEMU with its e1000 virtual NIC,
+   user-mode NAT, UTC RTC and RNG-capable CPU.
+4. In RTOS++, open Wi-Fi Settings. Select **Renew DHCP** if no address is
+   shown, then **Test HTTPS**. This makes a real certificate-verified GET to
+   `https://www.google.com/` using the same serialized kernel TCP/TLS service
+   as the browser. It reports an authenticated HTTP status, or the actual
+   DHCP, DNS, routing, TCP or TLS failure.
+5. Select **Open Browser** and enter `https://www.google.com/`. Alternatively
+   click the Google shortcut on the browser home page.
+
+Terminal equivalents: `wifi refresh`, `wifi test`, `wifi status`, and
+`web`. The settings operation is queued asynchronously; browser requests
+and renew/check operations cannot use the single TCP/TLS stack concurrently.
+A fetch on a connected interface with no address automatically attempts DHCP.
+Link loss clears stale address/route/ARP state. There is no automatic fake
+QEMU IP fallback.
+
+The virtual NIC does not report the host's SSID or Wi-Fi signal level, and
+its link can remain up while the host loses Internet, so use **Test HTTPS**
+rather than interpreting link state as Internet availability. The native
+RTL8821CE firmware/radio backend is still not registered; the panel does
+not advertise a native connection from PCI detection alone. Direct physical
+Wi-Fi association is not implemented in production. The host-assisted route
+is the supported way to use Wi-Fi for web browsing.
+
+Validation: kernel translation unit compiled (32-bit, freestanding header
+shims used because multilib C++ headers are unavailable), i386 browser ELF
+rebuilt, host readiness/DHCP decoder and settings/guest I/O task slot tests,
+browser script/URL/form tests and the mocked native station/DMA tests passed.
+No QEMU system boot, live Google test, or physical radio test was possible
+in the build environment.
+
 ## Native RTOS++ development status
 
 The physical PCIe card is still detected safely using **10EC:C821** or
@@ -121,8 +164,9 @@ traffic; the guest sees virtual Ethernet, not the physical RTL8821CE.
 This does not require exposing the hardware to a guest or changing host
 network settings.
 
-In RTOS++ run `ifconfig`, `dhcp` if necessary, and `web`. Native `wifi`
-will not see the physical card in this configuration; that is expected.
+In RTOS++ use the Wi-Fi Settings panel or `wifi settings`, then renew DHCP
+if needed, test HTTPS, and open the browser. Native `wifi` will not see
+the physical card in this configuration; that is expected.
 The TLS connection is performed inside RTOS++, through the emulated Ethernet.
 
 ## Sources

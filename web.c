@@ -1030,8 +1030,11 @@ static void nav_net(const char* url_in, int push)
                     : knet_http_get(host, port, path, s_page, NET_PAGE_MAX, &got, &flags);
         if (rc != KNET_OK) {
             const char* why =
-                rc == KNET_ERR_NONIC   ? "No network card or IP address. Start QEMU with -nic user,model=e1000" :
-                rc == KNET_ERR_DNS     ? "Could not look up this host name (DNS failed)." :
+                rc == KNET_ERR_NONIC   ? "No supported network interface. Open Wi-Fi Settings; for QEMU use -nic user,model=e1000." :
+                rc == KNET_ERR_LINK ? "Network link is down. Connect host Wi-Fi or Ethernet, then retry in Wi-Fi Settings." :
+                rc == KNET_ERR_ADDRESS ? "No DHCP address. Open Wi-Fi Settings and choose Renew DHCP." :
+                rc == KNET_ERR_ROUTE ? "No route to the server. Check gateway in Wi-Fi Settings." :
+                rc == KNET_ERR_DNS     ? "Could not look up this host name. Check DNS in Wi-Fi Settings." :
                 rc == KNET_ERR_CONNECT ? "Could not connect (refused or timed out)." :
                 rc == KNET_ERR_NODATA  ? "Connected, but the server sent nothing." :
                 rc == KNET_ERR_TLS_CERT ? "Certificate verification failed (untrusted issuer, wrong hostname, or invalid date)." :

@@ -24,6 +24,7 @@
 #include "apps/paint_window.h"
 #include "apps/snake_window.h"
 #include "apps/system_monitor_window.h"
+#include "apps/wifi_settings_window.h"
 
 // Small helper for case-insensitive name match.
 static inline bool dlauncher_match(const char* a, const char* b) {
@@ -63,6 +64,12 @@ static inline bool desktop_launch(const char* name, WindowManager* wm,
      || dlauncher_match(name, "top"))           { wm->add_window(new SystemMonitorWindow(sx, sy));    return true; }
     if (dlauncher_match(name, "matrix")
      || dlauncher_match(name, "inspector"))     { wm->add_window(new MatrixInspectorWindow(sx, sy));  return true; }
+    if (dlauncher_match(name,"wifi-settings")||dlauncher_match(name,"network")) {
+        if(sx+440>(int)fb_info.width)sx=(int)fb_info.width-440;
+        if(sy+360>(int)fb_info.height)sy=(int)fb_info.height-360;
+        if(sx<0)sx=0;if(sy<0)sy=0;
+        wm->add_window(new WifiSettingsWindow(sx,sy));return true;
+    }
     if (dlauncher_match(name, "about"))         { wm->add_window(new AboutWindow(sx, sy));            return true; }
     return false;
 }
@@ -71,7 +78,7 @@ static inline bool desktop_launch(const char* name, WindowManager* wm,
 static inline const char** desktop_app_names() {
     static const char* NAMES[] = {
         "clock", "calc", "paint", "snake", "mines",
-        "monitor", "matrix", "about", nullptr,
+        "monitor", "matrix", "about", "wifi-settings", nullptr,
     };
     return NAMES;
 }

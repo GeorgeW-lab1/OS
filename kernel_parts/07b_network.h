@@ -306,6 +306,8 @@ static void e1k_poll() {
 }
 
 #include "07d_wifi_bridge.h"
+#include "07e_network_readiness.h"
+static void net_observe_link();
 
 // ─────────────────────────── NIC-independent entry points ────────────────────
 static bool net_send_frame(const uint8_t* d, uint32_t len) {
@@ -328,6 +330,7 @@ static void net_poll() {                                 // call often; re-entra
     if (g_nic_type == NIC_RTL8139) rtl_poll();
     else if(g_nic_type == NIC_E1000) e1k_poll();
     else if(g_nic_type == NIC_RTL8821CE) wifi_native_poll();
+    net_observe_link();
     g_net_in_poll = false;
     rtos_service_checkpoint();
 }
@@ -341,6 +344,12 @@ struct __attribute__((packed)) NetUdp  { uint16_t sport, dport, len, csum; };
 
 static uint32_t g_ip = 0, g_mask = 0xFFFFFF00u, g_gw = 0, g_dns = 0;   // host byte order: a<<24|b<<16|c<<8|d
 static bool     g_net_configured = false;
+static bool g_net_last_link = false;
+static unsigned g_net_link_generation = 0;
+static unsigned g_net_config_generation = 0;
+static NetReadyStage net_stage() {
+    return net_ready_stage(g_nic_type!=NIC_NONE,net_link_up(),g_ip!=0,g_dns!=0);
+}
 
 static inline void     net_put_ip(uint8_t* o, uint32_t ip) { o[0] = ip >> 24; o[1] = ip >> 16; o[2] = ip >> 8; o[3] = ip; }
 static inline uint32_t net_get_ip(const uint8_t* p) { return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3]; }
@@ -361,6 +370,15 @@ static NetArpEntry g_arp[8];
 static void wifi_native_clear_ip() {
     g_ip=g_gw=g_dns=0;g_mask=0xFFFFFF00u;g_net_configured=false;
     for(unsigned i=0;i<8;i++)g_arp[i].valid=false;
+    ++g_net_config_generation;
+}
+static void net_observe_link() {
+    bool link=net_link_up();
+    if(link==g_net_last_link)return;
+    g_net_last_link=link;
+    ++g_net_link_generation;
+    if(!link)wifi_native_clear_ip(); // discard stale address, route and ARP
+    g_evt_dirty=true;
 }
 static int g_arp_rr = 0;
 
@@ -447,14 +465,7 @@ static volatile uint16_t g_udp_wait_port = 0;
 static volatile bool     g_udp_got = false;
 static uint8_t           g_udp_buf[1500];
 static uint32_t          g_udp_len, g_udp_from;
-
-static bool net_udp_wait(uint16_t port, uint32_t timeout_ms) {
-    g_udp_got = false; g_udp_wait_port = port;
-    uint64_t dl = net_deadline(timeout_ms);
-    while (!g_udp_got && !net_expired(dl)) net_poll();
-    g_udp_wait_port = 0;
-    return g_udp_got;
-}
+static uint16_t          g_udp_from_port;
 
 // ICMP echo ------------------------------------------------------------------
 static volatile bool g_ping_got = false;
@@ -516,7 +527,7 @@ static void net_input(const uint8_t* f, uint32_t len) {
         if (g_udp_wait_port && dport == g_udp_wait_port && !g_udp_got) {
             g_udp_len = ulen - 8; if (g_udp_len > sizeof(g_udp_buf)) g_udp_len = sizeof(g_udp_buf);
             net_cpy(g_udp_buf, pl + 8, g_udp_len);
-            g_udp_from = src; g_udp_got = true;
+            g_udp_from = src; g_udp_from_port=net_h16(u->sport); g_udp_got = true;
         }
     }
 }
@@ -524,29 +535,10 @@ static void net_input(const uint8_t* f, uint32_t len) {
 // ──────────────────────────────────── DHCP ───────────────────────────────────
 static bool net_dhcp_parse(uint32_t xid, uint8_t want_type, uint32_t* yi, uint32_t* srv,
                            uint32_t* mask, uint32_t* gw, uint32_t* dns) {
-    if (g_udp_len < 240) return false;
-    const uint8_t* b = g_udp_buf;
-    if (b[0] != 2) return false;
-    if (net_h32(*(const uint32_t*)(b + 4)) != xid) return false;
-    if (!net_eq(b + 28, g_mac, 6)) return false;
-    if (b[236] != 0x63 || b[237] != 0x82 || b[238] != 0x53 || b[239] != 0x63) return false;
-    *yi = net_get_ip(b + 16);
-    uint8_t type = 0;
-    for (uint32_t i = 240; i < g_udp_len;) {
-        uint8_t o = b[i++];
-        if (o == 255) break;
-        if (o == 0) continue;
-        if (i >= g_udp_len) break;
-        uint8_t l = b[i++];
-        if (i + l > g_udp_len) break;
-        if (o == 53 && l == 1) type = b[i];
-        else if (o == 54 && l == 4) *srv = net_get_ip(b + i);
-        else if (o == 1 && l == 4) *mask = net_get_ip(b + i);
-        else if (o == 3 && l >= 4) *gw = net_get_ip(b + i);
-        else if (o == 6 && l >= 4) *dns = net_get_ip(b + i);
-        i += l;
-    }
-    return type == want_type;
+    NetDhcpReply r;
+    if(!net_decode_dhcp(g_udp_buf,g_udp_len,g_udp_from_port,xid,want_type,g_mac,&r))return false;
+    *yi=r.ip;*srv=r.server;*mask=r.mask;*gw=r.gateway;*dns=r.dns;
+    return true;
 }
 
 static uint32_t g_dhcp_xid_ctr = 0;
@@ -572,30 +564,54 @@ static void net_dhcp_send(uint32_t xid, uint8_t type, uint32_t req_ip, uint32_t 
 }
 
 static bool net_dhcp() {
-    if (g_nic_type == NIC_NONE || (g_nic_type==NIC_RTL8821CE&&!wifi_native_link())) return false;
-    uint32_t saved_ip = g_ip; g_ip = 0;                 // unconfigured while negotiating
-    uint32_t xid = (uint32_t)net_rdtsc() ^ (++g_dhcp_xid_ctr * 0x9E3779B1u);
-    uint32_t yi = 0, srv = 0, mask = 0, gw = 0, dns = 0;
-    bool ok = false;
-    for (int attempt = 0; attempt < 3 && !ok; attempt++) {
-        net_dhcp_send(xid, 1, 0, 0);                    // DISCOVER
-        g_udp_wait_port = 0;
-        if (!net_udp_wait(68, 1500)) continue;
-        if (!net_dhcp_parse(xid, 2, &yi, &srv, &mask, &gw, &dns)) continue;   // OFFER
-        net_dhcp_send(xid, 3, yi, srv);                 // REQUEST
-        uint64_t dl = net_deadline(1500);
-        while (!net_expired(dl)) {
-            if (!net_udp_wait(68, 200)) continue;
-            uint32_t yi2 = 0, srv2 = 0, m2 = 0, g2 = 0, d2 = 0;
-            if (net_dhcp_parse(xid, 5, &yi2, &srv2, &m2, &g2, &d2)) {       // ACK
-                yi = yi2; if (m2) mask = m2; if (g2) gw = g2; if (d2) dns = d2;
-                ok = true; break;
+    net_observe_link();
+    if(g_nic_type==NIC_NONE||!net_link_up())return false;
+    unsigned generation=g_net_link_generation;
+    uint32_t saved_ip=g_ip; g_ip=0;
+    uint32_t xid=(uint32_t)net_rdtsc()^(++g_dhcp_xid_ctr*0x9E3779B1u);
+    bool ok=false;uint32_t yi=0,srv=0,mask=0,gw=0,dns=0;
+    for(int attempt=0;attempt<3&&!ok&&g_net_link_generation==generation;attempt++){
+        yi=srv=mask=gw=dns=0;
+        // Arm before sending: a fast virtual NIC reply must not be discarded.
+        g_udp_got=false;g_udp_wait_port=68;
+        net_dhcp_send(xid,1,0,0);
+        uint64_t deadline=net_deadline(1500);
+        bool offered=false;
+        while(!net_expired(deadline)&&g_net_link_generation==generation){
+            net_poll();
+            if(!g_udp_got)continue;
+            yi=srv=mask=gw=dns=0;
+            offered=net_dhcp_parse(xid,2,&yi,&srv,&mask,&gw,&dns)&&yi&&srv;
+            g_udp_got=false;
+            if(offered)break;
+        }
+        if(!offered)continue;
+        net_dhcp_send(xid,3,yi,srv);
+        deadline=net_deadline(1500);
+        while(!net_expired(deadline)&&g_net_link_generation==generation){
+            net_poll();
+            if(!g_udp_got)continue;
+            uint32_t yi2=0,srv2=0,m2=0,g2=0,d2=0;
+            bool ack=net_dhcp_parse(xid,5,&yi2,&srv2,&m2,&g2,&d2);
+            g_udp_got=false;
+            if(ack&&yi2==yi&&srv2==srv){
+                if(m2)mask=m2;
+                if(g2)gw=g2;
+                if(d2)dns=d2;
+                ok=true;break;
             }
         }
     }
-    if (!ok) { g_ip = saved_ip; return false; }
-    g_ip = yi; g_mask = mask ? mask : 0xFFFFFF00u; g_gw = gw; g_dns = dns ? dns : gw;
-    g_net_configured = true;
+    g_udp_wait_port=0;g_udp_got=false;
+    if(!ok||g_net_link_generation!=generation||!net_link_up()){
+        if(g_net_link_generation==generation&&net_link_up())g_ip=saved_ip;
+        else wifi_native_clear_ip();
+        return false;
+    }
+    g_ip=yi;g_mask=mask?mask:0xFFFFFF00u;g_gw=gw;g_dns=dns?dns:gw;
+    g_net_configured=true;
+    for(unsigned i=0;i<8;i++)g_arp[i].valid=false;
+    ++g_net_config_generation;g_evt_dirty=true;
     return true;
 }
 
@@ -643,7 +659,7 @@ static bool net_dns_resolve(const char* name, uint32_t* ip_out) {
         uint64_t dl = net_deadline(1500);
         while (!g_udp_got && !net_expired(dl)) net_poll();
         g_udp_wait_port = 0;
-        if (!g_udp_got) continue;
+        if (!g_udp_got || g_udp_from!=g_dns || g_udp_from_port!=53) continue;
         const uint8_t* r = g_udp_buf; uint32_t rl = g_udp_len;
         if (rl < 12 || (uint16_t)((r[0] << 8) | r[1]) != id || !(r[2] & 0x80) || (r[3] & 0x0F)) continue;
         uint32_t an = (r[6] << 8) | r[7], p = 12;
@@ -695,7 +711,7 @@ static bool net_ping_once(uint32_t ip, uint32_t timeout_ms, uint32_t* rtt_x10) {
 }
 
 
-// ════════════════════════ TCP client + HTTP/1.0 GET ═════════════════════════
+// ════════════════════════ TCP client + HTTP GET ═════════════════════════
 // Deliberately small: ONE outgoing connection at a time, active open only,
 // in-order receive (an out-of-order segment just triggers a duplicate ACK so
 // the peer retransmits), stop-and-wait transmit (requests fit one segment).
@@ -870,7 +886,7 @@ static void tcp_close() {
     g_tcp_active = false;
 }
 
-// ── HTTP/1.0 GET ──────────────────────────────────────────────────────────
+// ── HTTP/1.1 GET ──────────────────────────────────────────────────────────
 // Status codes shared with the guest ABI (bochs_drivers.h KNET_*).
 #define KNET_OK          0
 #define KNET_ERR_NONIC  (-1)
@@ -883,6 +899,9 @@ static void tcp_close() {
 #define KNET_ERR_TLS_ENTROPY (-12)
 #define KNET_ERR_TLS_CLOCK (-13)
 #define KNET_ERR_TLS_TRANSFER (-14)
+#define KNET_ERR_LINK (-15)
+#define KNET_ERR_ADDRESS (-16)
+#define KNET_ERR_ROUTE (-17)
 #define KNET_F_TRUNC     1      // buffer filled / response cut short
 #define KNET_F_TIMEOUT   2      // stopped on idle/total timeout rather than a clean close
 
@@ -909,9 +928,15 @@ static int net_http_get(const char* host, uint32_t port, const char* path,
         // BearSSL's minimal verifier checks DNS names, not IP SANs.
         if (net_parse_ip(host,&literal)) return KNET_ERR_ARGS;
     }
-    if (g_nic_type == NIC_NONE || !g_ip) return KNET_ERR_NONIC;
+    net_observe_link();
+    if(g_nic_type==NIC_NONE)return KNET_ERR_NONIC;
+    if(!net_link_up())return KNET_ERR_LINK;
+    // If the interface came up after boot or lost its DHCP configuration,
+    // acquire an address using the very same serialized browser request.
+    if(!g_ip&&!net_dhcp())return net_link_up()?KNET_ERR_ADDRESS:KNET_ERR_LINK;
     uint32_t ip;
-    if (!net_resolve_host(host, &ip)) return KNET_ERR_DNS;
+    if(!net_resolve_host(host,&ip))return net_link_up()?KNET_ERR_DNS:KNET_ERR_LINK;
+    if(!net_target_route(g_ip,g_mask,g_gw,ip))return KNET_ERR_ROUTE;
 
     static char req[640];
     char* o = req; const char* e = req + sizeof(req) - 1;
@@ -928,7 +953,11 @@ static int net_http_get(const char* host, uint32_t port, const char* path,
 
     if (secure) {
 #ifdef RTOS_ENABLE_TLS
-        return net_https_fetch(host,ip,(uint16_t)port,req,(uint32_t)(o-req),out,cap,got,flags);
+        unsigned generation=g_net_link_generation;
+        int rc=net_https_fetch(host,ip,(uint16_t)port,req,(uint32_t)(o-req),out,cap,got,flags);
+        net_observe_link();
+        if(generation!=g_net_link_generation||!net_link_up()){*got=*flags=0;return KNET_ERR_LINK;}
+        return rc;
 #else
         return KNET_ERR_TLS;
 #endif
@@ -936,10 +965,11 @@ static int net_http_get(const char* host, uint32_t port, const char* path,
     g_tcp_stream = false;
     g_tcp_out = out; g_tcp_cap = cap;
     g_tcp_timed_out = false;
-    if (!tcp_connect(ip, (uint16_t)port)) return KNET_ERR_CONNECT;
+    if (!tcp_connect(ip, (uint16_t)port)) return net_link_up()?KNET_ERR_CONNECT:KNET_ERR_LINK;
     if (tcp_send_data((const uint8_t*)req, (uint16_t)(o - req))) tcp_recv_all(6000, 25000);
     tcp_close();
     *got = g_tcp_got;                                                // set on EVERY path (partial data still counts)
+    if(!net_link_up()){*got=*flags=0;return KNET_ERR_LINK;}
     if (g_tcp_over) *flags |= KNET_F_TRUNC;
     if (g_tcp_timed_out) *flags |= KNET_F_TIMEOUT;
     return g_tcp_got ? KNET_OK : KNET_ERR_NODATA;
@@ -992,13 +1022,13 @@ static bool net_init(uint32_t tsc_per_ms) {
     }
     if (g_nic_type == NIC_NONE) return false;
 
-    // Wait (bounded) for link, then try DHCP; fall back to QEMU user-net defaults.
+    // Wait (bounded) for link, then try DHCP. Never invent a QEMU address
+    // on a physical network or claim a disconnected link is configured.
     uint64_t dl = net_deadline(3000);
     while (!net_link_up() && !net_expired(dl)) net_pause();
-    if (net_link_up() && net_dhcp()) return true;
-    g_ip = 0x0A00020Fu; g_mask = 0xFFFFFF00u; g_gw = 0x0A000202u; g_dns = 0x0A000203u;   // 10.0.2.15 /24
-    g_net_configured = false;
-    return true;
+    net_observe_link();
+    if(net_link_up())net_dhcp();
+    return true; // interface detected; not necessarily ready
 }
 
 static char* wifi_hex(char* o, unsigned v, unsigned digits) {
@@ -1036,10 +1066,65 @@ static void net_show_config() {
     if (g_nic_type == NIC_NONE) { net_puts("No active network interface.\n"); return; }
     o = net_cat(b, "NIC : "); o = net_cat(o, g_nic_name); o = net_cat(o, net_link_up() ? "  [link up]\n" : "  [NO LINK]\n"); net_puts(b);
     o = net_cat(b, "MAC : "); o = net_macstr(o, g_mac); *o++ = '\n'; *o = 0; net_puts(b);
-    o = net_cat(b, "IP  : "); o = net_ipstr(o, g_ip); o = net_cat(o, g_net_configured ? "  (DHCP)\n" : "  (static default)\n"); net_puts(b);
+    o = net_cat(b, "IP  : "); o = net_ipstr(o, g_ip); o = net_cat(o, g_net_configured ? "  (DHCP)\n" : (g_ip?"  (manual)\n":"  (not configured)\n")); net_puts(b);
     o = net_cat(b, "Mask: "); o = net_ipstr(o, g_mask); *o++ = '\n'; *o = 0; net_puts(b);
     o = net_cat(b, "GW  : "); o = net_ipstr(o, g_gw); *o++ = '\n'; *o = 0; net_puts(b);
     o = net_cat(b, "DNS : "); o = net_ipstr(o, g_dns); *o++ = '\n'; *o = 0; net_puts(b);
+}
+
+// Shared settings state. The actual operation runs in the serialized network
+// worker (same stack as web); GUI drawing never performs blocking network IO.
+enum NetSettingsOp { NET_SETTINGS_NONE, NET_SETTINGS_RENEW, NET_SETTINGS_TEST };
+static int g_net_settings_op=NET_SETTINGS_NONE;
+static bool g_net_settings_pending=false;
+static int g_net_settings_rc=0,g_net_settings_http_code=0;
+static unsigned g_net_settings_generation=0;
+bool rtos_queue_network_settings(int op);
+static const char* net_settings_error(int rc){
+    switch(rc){
+    case KNET_ERR_NONIC:return "No supported interface";
+    case KNET_ERR_LINK:return "Link down";
+    case KNET_ERR_ADDRESS:return "DHCP failed";
+    case KNET_ERR_ROUTE:return "No route / gateway";
+    case KNET_ERR_DNS:return "DNS lookup failed";
+    case KNET_ERR_CONNECT:return "TCP connection failed";
+    case KNET_ERR_TLS_CERT:return "TLS certificate rejected";
+    case KNET_ERR_TLS_CLOCK:return "UTC clock invalid";
+    case KNET_ERR_TLS_ENTROPY:return "CPU entropy unavailable";
+    case KNET_ERR_TLS_TRANSFER:return "TLS transfer incomplete";
+    case KNET_ERR_TLS:return "TLS handshake/protocol failed";
+    default:return "Network operation failed";
+    }
+}
+static int net_settings_execute(int op){
+    g_net_settings_http_code=0;
+    if(op==NET_SETTINGS_RENEW){
+        net_observe_link();
+        if(g_nic_type==NIC_NONE)return KNET_ERR_NONIC;
+        if(!net_link_up())return KNET_ERR_LINK;
+        return net_dhcp()?KNET_OK:(net_link_up()?KNET_ERR_ADDRESS:KNET_ERR_LINK);
+    }
+    if(op==NET_SETTINGS_TEST){
+        // Deliberately bounded response: only the authenticated HTTP status
+        // is needed. This is a user-triggered HTTPS GET, not an ICMP probe.
+        static uint8_t reply[8192];uint32_t got=0,flags=0;
+        int rc=net_http_get("www.google.com",443,"/",reply,sizeof reply,&got,&flags,true);
+        if(rc!=KNET_OK)return rc;
+        if(got<12||!net_eq(reply,"HTTP/1.",7)||(reply[7]!='0'&&reply[7]!='1')||
+           reply[8]!=' '||reply[9]<'2'||reply[9]>'5'||reply[10]<'0'||reply[10]>'9'||
+           reply[11]<'0'||reply[11]>'9')return KNET_ERR_NODATA;
+        g_net_settings_http_code=(reply[9]-'0')*100+(reply[10]-'0')*10+(reply[11]-'0');
+        return KNET_OK;
+    }
+    return KNET_ERR_ARGS;
+}
+static void net_settings_report(){
+    if(g_net_settings_pending){net_puts("Network settings operation pending.\n");return;}
+    if(!g_net_settings_op)return;
+    if(g_net_settings_generation!=g_net_config_generation){net_puts("Previous check is stale; retest.\n");return;}
+    if(g_net_settings_rc){net_puts(net_settings_error(g_net_settings_rc));net_puts("\n");return;}
+    if(g_net_settings_op==NET_SETTINGS_RENEW){net_puts("DHCP address acquired. Test HTTPS separately.\n");return;}
+    char b[32],*o=net_cat(b,"Google HTTPS HTTP ");o=net_u32(o,g_net_settings_http_code);net_cat(o,"\n");net_puts(b);
 }
 
 static bool net_is_command(const char* c) {
@@ -1061,8 +1146,20 @@ static int net_tokens(char* a, char** tok, int max) {
 }
 
 static void net_run_command(const char* cmd, char* args) {
-    if(g_net_worker_active||g_net_quarantined){net_puts("Network service is busy or quarantined. See tasks.\n");return;}
     char* t[4]; int n = net_tokens(args, t, 4);
+    if(net_seq(cmd,"wifi")&&n&&(net_seq(t[0],"refresh")||net_seq(t[0],"test"))){
+        int op=net_seq(t[0],"refresh")?NET_SETTINGS_RENEW:NET_SETTINGS_TEST;
+        if(rtos_queue_network_settings(op))net_puts("Queued. Open Wi-Fi Settings or run wifi status to see the result.\n");
+        else net_puts("Cannot queue network operation (busy or unavailable).\n");
+        return;
+    }
+    if(net_seq(cmd,"wifi")&&(!n||net_seq(t[0],"status"))){
+        if(!g_wifi.present)wifi_show();
+        if(g_nic_type==NIC_E1000||g_nic_type==NIC_RTL8139)
+            net_puts("Ethernet active; in QEMU this can use host Wi-Fi.\n");
+        net_show_config();net_settings_report();return;
+    }
+    if(g_net_worker_active||g_net_quarantined){net_puts("Network service is busy or quarantined. See tasks.\n");return;}
     char b[160], *o;
     if (net_seq(cmd, "wifi")) {
         if (n && net_seq(t[0],"probe")) rtl8821ce_probe();
@@ -1093,7 +1190,8 @@ static void net_run_command(const char* cmd, char* args) {
             if (!net_parse_ip(t[0], &ip) || !net_parse_ip(t[1], &mask) || (n >= 3 && !net_parse_ip(t[2], &gw))) {
                 net_puts("Usage: ifconfig [<ip> <mask> [<gateway>]]\n"); return;
             }
-            g_ip = ip; g_mask = mask; g_gw = gw; if (!g_dns) g_dns = gw; g_net_configured = false;
+            g_ip = ip; g_mask = mask; g_gw = gw; g_dns = gw; g_net_configured = false;
+            ++g_net_config_generation;g_evt_dirty=true;
             for (int i = 0; i < 8; i++) g_arp[i].valid = false;
         }
         net_show_config();

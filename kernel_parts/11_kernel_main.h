@@ -375,7 +375,7 @@ static int net_job_entry(void* ctx){
     return j.cmd==2?net_guest_https_get(j.host,j.port,j.path,j.response,j.cap,&j.got,&j.flags):
                     net_guest_http_get(j.host,j.port,j.path,j.response,j.cap,&j.got,&j.flags);
 }
-static bool net_job_ready(void* ctx){return g_net_quarantined||!g_net_active||g_net_active==ctx;}
+static bool net_job_ready(void* ctx){return g_net_quarantined||!g_net_worker_active||g_net_active==ctx;}
 static void net_job_cleanup(void* ctx,TaskState state,int code){
     auto& j=*(NetJob*)ctx;
     net_job_deliver(j,state==TASK_KILLED?-4:code);
@@ -413,6 +413,48 @@ extern "C" int rtos_queue_guest_net(int slot,unsigned mbox,unsigned addr,unsigne
         p.io_pending=true;++g_task_ui_serial;return 1;
     }
     return 0;
+}
+// Settings checks and browser fetches share a single service fiber and own
+// the NIC/TCP stack exclusively. No blocking network calls in GUI callbacks.
+struct NetworkSettingsJob {bool started=false;int op=0;uint32_t pid=0;};
+static NetworkSettingsJob g_settings_job;
+static int settings_job_entry(void* ctx){
+    return net_settings_execute(((NetworkSettingsJob*)ctx)->op);
+}
+static bool settings_job_ready(void* ctx){
+    return g_net_quarantined||!g_net_worker_active||((NetworkSettingsJob*)ctx)->started;
+}
+static void settings_job_cleanup(void* ctx,TaskState state,int rc){
+    auto& j=*(NetworkSettingsJob*)ctx;
+    g_net_settings_rc=state==TASK_KILLED?KNET_ERR_NODATA:rc;
+    g_net_settings_pending=false;
+    g_net_settings_generation=g_net_config_generation;
+    if(j.started)g_net_worker_active=false;
+    j={};
+    ++g_task_ui_serial;g_evt_dirty=true;
+}
+static TaskResult settings_job_step(void* ctx,unsigned){
+    auto& j=*(NetworkSettingsJob*)ctx;
+    if(g_net_quarantined)return {TASK_FAILED,-223};
+    if(!j.started){
+        j.started=true;g_net_worker_active=true;
+        if(auto* r=g_tasks.find(j.pid))r->locked=true;
+        service_fiber_init(g_net_fiber,settings_job_entry,&j);
+    }
+    service_fiber_resume(g_net_fiber,net_deadline(2));
+    if(!g_net_fiber.done)return {TASK_READY,0};
+    int rc=g_net_fiber.result;if(rc<=-200)g_net_quarantined=true;
+    return {rc?TASK_FAILED:TASK_EXITED,rc};
+}
+bool rtos_queue_network_settings(int op){
+    if((op!=NET_SETTINGS_RENEW&&op!=NET_SETTINGS_TEST)||g_net_quarantined||
+       g_net_settings_pending||g_settings_job.pid)return false;
+    g_settings_job={};g_settings_job.op=op;
+    g_settings_job.pid=g_tasks.create(TASK_IO,MAX_ELF_PROCESSES,op==NET_SETTINGS_RENEW?"Network DHCP":"Google HTTPS check",
+        true,false,&g_settings_job,settings_job_step,settings_job_ready,settings_job_cleanup);
+    if(!g_settings_job.pid)return false;
+    g_net_settings_op=op;g_net_settings_pending=true;g_net_settings_http_code=0;
+    ++g_task_ui_serial;g_evt_dirty=true;return true;
 }
 struct CompileJob {bool used=false,started=false,run_after=false,tiny=false;uint32_t pid=0;char src[256],out[256],cwd[256];};
 static CompileJob g_compile_jobs[4];
@@ -1098,7 +1140,7 @@ extern "C" void kernel_main(uint32_t magic, uint32_t multiboot_addr) {
     if (net_init(ml_tsc_per_ms)) {
         char nmsg[96]; char* o = nmsg;
         o = net_cat(o, "Net: "); o = net_cat(o, g_nic_name); o = net_cat(o, "  IP ");
-        o = net_ipstr(o, g_ip); o = net_cat(o, g_net_configured ? " (DHCP)\n" : " (static)\n");
+        o = net_ipstr(o, g_ip); o = net_cat(o, g_net_configured ? " (DHCP)\n" : " (not configured)\n");
         wm.print_to_focused(nmsg);
     } else {
         wm.print_to_focused("Net: no supported Ethernet NIC (RTL8139/e1000/e1000e).\n");

@@ -47,6 +47,17 @@ archive was compiled. Host browser and local native TLS tests passed.
 Full boot, NIC integration and live Google access were not verified in the
 build environment. Rebuild the kernel and disk using the README instructions.
 
+## Wi-Fi / network settings
+
+Right-click the desktop and choose **Wi-Fi Settings**, or run
+`wifi settings`. After the host Wi-Fi connection is established, use
+**Renew DHCP** and **Test HTTPS** (a real verified GET to www.google.com)
+and **Open Browser**. Browser requests automatically try DHCP when a
+connected interface has no address, and distinguish link, address, route, DNS,
+TCP and TLS errors. The host Wi-Fi/QEMU integration is supported; native
+RTL8821CE physical association still needs its board RF backend.
+The test checks HTTPS reachability, not complete Google page rendering.
+
 ## Run it
 
     make BOCHS=1            # rebuild the kernel (needed: adds the network ABI)
