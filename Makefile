@@ -6,6 +6,7 @@ ISODIR   := iso
 MULTIBOOT := $(ISODIR)/boot/main.elf
 MAIN     := main.iso
 DISK_IMG := disk.img
+RAMDISK_IMG := $(ISODIR)/boot/ramdisk.img
 
 # ── Compiler flags ───────────────────────────────────────────
 CXXFLAGS := -ffreestanding -O2 -Wall -Wextra \
@@ -76,7 +77,7 @@ $(DISK_IMG):
 	python3 mkfat32.py $(DISK_IMG) 128
 	@echo ">>> $(DISK_IMG) ready."
 
-iso: $(MULTIBOOT)
+iso: $(MULTIBOOT) ramdisk
 	mkdir -p iso/boot/grub
 	printf '%s\n'                                                 \
 	    'set timeout=3'                                           \
@@ -89,11 +90,13 @@ iso: $(MULTIBOOT)
 	    'terminal_output console'                                 \
 	    'menuentry "RTOS++" {'                                    \
 	    '    multiboot /boot/main.elf'                            \
+	    '    module /boot/ramdisk.img rtos-ramdisk'                 \
 	    '    boot'                                                \
 	    '}'                                                       \
 	    'menuentry "RTOS++ (text console only)" {'                \
 	    '    set gfxpayload=text'                                 \
 	    '    multiboot /boot/main.elf'                            \
+	    '    module /boot/ramdisk.img rtos-ramdisk'                 \
 	    '    boot'                                                \
 	    '}'                                                       \
 	    > iso/boot/grub/grub.cfg
@@ -643,7 +646,7 @@ $(MULTIBOOT): boot.o kernel.o hello_blob.o test_module.o $(BOCHS_OBJ) $(TCC_KERN
 #    apt-get install grub-pc-bin grub-efi-amd64-bin grub-efi-ia32-bin \
 #                    xorriso mtools
 # ============================================================
-$(MAIN): $(MULTIBOOT)
+$(MAIN): $(MULTIBOOT) ramdisk
 	mkdir -p iso/boot/grub
 	printf '%s\n'                                                 \
 	    'set timeout=3'                                           \
@@ -656,11 +659,13 @@ $(MAIN): $(MULTIBOOT)
 	    'terminal_output console'                                 \
 	    'menuentry "RTOS++" {'                                    \
 	    '    multiboot /boot/main.elf'                            \
+	    '    module /boot/ramdisk.img rtos-ramdisk'                 \
 	    '    boot'                                                \
 	    '}'                                                       \
 	    'menuentry "RTOS++ (text console only)" {'                \
 	    '    set gfxpayload=text'                                 \
 	    '    multiboot /boot/main.elf'                            \
+	    '    module /boot/ramdisk.img rtos-ramdisk'                 \
 	    '    boot'                                                \
 	    '}'                                                       \
 	    > iso/boot/grub/grub.cfg
@@ -733,6 +738,14 @@ run-test: test_main
 
 # ── webdisk: web renderer + editor + driver kit + headers → disk.img ─────────
 #   make webdisk       (see mkwebdisk.sh for exactly what is copied)
-.PHONY: webdisk
+.PHONY: ramdisk webdisk
+# No generated RAM disk is distributed in the source ZIP. This phony
+# target builds a fresh image from current sources and guest executables
+# each time make, make iso, or make ramdisk is invoked.
+ramdisk: $(TCC_I386) hello
+	@echo ">>> Constructing RAM disk from the current project source and fresh guest programs..."
+	python3 mkramdisk.py --output $(RAMDISK_IMG) --tcc $(TCC_I386)
+	@echo ">>> RAM disk ready: $(RAMDISK_IMG)"
+
 webdisk: $(DISK_IMG) setup-tcc
 	sh mkwebdisk.sh $(DISK_IMG)

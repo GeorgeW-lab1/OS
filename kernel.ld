@@ -90,6 +90,7 @@ SECTIONS
     }
 
     _kernel_end = .;
+    kernel_end = .;
 
     /* ── Discard C++ exception tables (freestanding, no unwinding) ─ */
     /DISCARD/ : {

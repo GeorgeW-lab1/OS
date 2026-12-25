@@ -943,6 +943,36 @@ static void ml_calibrate_tsc() {
     if (ok && d > 100000ull && d < 0xFFFFFFFFull) ml_tsc_per_ms = (uint32_t)d / 10;
 }
 
+extern "C" uint8_t kernel_end[];
+static bool ramdisk_attach_from_multiboot(const multiboot_info* mbi) {
+    struct Module { uint32_t start, end, string, reserved; };
+    if (!mbi || !(mbi->flags & (1u << 3)) || !mbi->mods_addr ||
+        mbi->mods_count == 0 || mbi->mods_count > 32 ||
+        mbi->mods_addr > 0xffffffffu - mbi->mods_count*sizeof(Module)) return false;
+    const Module* modules = (const Module*)(uintptr_t)mbi->mods_addr;
+    for (uint32_t i = 0; i < mbi->mods_count; ++i) {
+        const Module& m = modules[i];
+        if (m.start < (uintptr_t)kernel_end || m.end <= m.start ||
+            !m.string || m.end-m.start > 256u*1024u*1024u || m.end-m.start < 512)
+            continue;
+        const char* tag = (const char*)(uintptr_t)m.string;
+        // The Multiboot command line is NUL-terminated. Accept the tag
+        // alone or as a separate token after the image pathname.
+        bool tagged = false;
+        for (unsigned j = 0; j < 240 && tag[j]; ++j) {
+            if ((j==0 || tag[j-1]==' ') && !strncmp(tag+j, "rtos-ramdisk", 12)) {
+                char end = tag[j+12];
+                if (!end || end==' ') { tagged = true; break; }
+            }
+        }
+        if (!tagged) continue;
+        void* data = (void*)(uintptr_t)m.start;
+        if (!memcmp((uint8_t*)data+71, "RTOS RAM   ", 11) &&
+            g_ramdisk.attach(data, m.end-m.start)) return true;
+    }
+    return false;
+}
+
 extern "C" void kernel_main(uint32_t magic, uint32_t multiboot_addr) {
 
     // ── Verify Multiboot 1 magic FIRST, before any hardware probing ───────────
@@ -1044,22 +1074,19 @@ extern "C" void kernel_main(uint32_t magic, uint32_t multiboot_addr) {
         wm.print_to_focused("Mouse: init failed (keyboard-only mode).\n");
     }
 
-    // ── AHCI disk + FAT32 ─────────────────────────────────────────────────────
+    // AHCI remains available, but a valid Multiboot module is the
+    // default volume. No physical disk is required for the RAM disk.
     disk_init();
-    // Don't hardcode a port selection here — disk_init() already
-    // auto-selected the first port with an attached device. Hardcoding
-    // "1" only worked on the QEMU command line in compile.md (which puts
-    // the hard disk on ahci.1); bare-metal and VMware almost always have
-    // the boot disk on port 0 and would have silently fallen back to no
-    // selection. Pass "" to just list the detected ports for the user.
-    cmd_list_and_select_disk("");
-
-    if (ahci_base) {
-        fat32_init();
-        wm.print_to_focused("Disk: AHCI found.\n");
+    int physical = g_ahci_port;
+    if (ramdisk_attach_from_multiboot(mbi) && mount_disk_volume(RAMDISK_PORT)) {
+        wm.print_to_focused("Disk: RAM disk mounted; source and programs ready.\n");
+    } else if (ahci_base && physical >= 0) {
+        mount_disk_volume(physical);
+        wm.print_to_focused("Disk: AHCI fallback.\n");
     } else {
-        wm.print_to_focused("Disk: no AHCI controller.\n");
+        wm.print_to_focused("Disk: no usable RAM disk or AHCI drive.\n");
     }
+    cmd_list_and_select_disk("");
     if (current_directory_cluster) {
         wm.load_desktop_items();
 

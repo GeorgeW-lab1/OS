@@ -1,0 +1,11 @@
+RTOS++ RAM disk verification
+- Compiled current kernel translation unit in freestanding 32-bit mode, including TLS and Bochs: PASS.
+- Built 24 i386 guest ELFs, including browser, editor, demos, and eight archived games: PASS.
+- Independent FAT32 traversal and SHA-256 verification for every manifest entry, both FAT copies, long names, directory parent links, cluster allocation and ELF headers: PASS.
+- Host test of the same RAM block device attach/read/write and bounds checks: PASS.
+- GRUB ISO boot and interactive guest execution: not tested (GRUB/xorriso and QEMU not installed in this environment).
+
+Cross-volume update:
+- Host tests of the same path parser and FAT32 copy routine: both directions with unequal cluster sizes, binary data (including NUL bytes), source preservation, empty files and matching FAT mirrors: PASS.
+- Full destination, simulated destination write failure and corrupt source chain: rollback of unpublished clusters PASS.
+- Source release ZIP omits the generated RAM image; make ramdisk reconstructs it from source.

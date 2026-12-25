@@ -148,6 +148,7 @@ static constexpr int EDIT_LINE_PIX = 10;   // line height
 // file wraps identically to how it would look if it had been typed.
 static constexpr int EDITOR_WRAP_WIDTH = 75;
 public:  // put_char overrides Window::put_char
+    bool disk_edit_active() const override { return in_editor; }
 void put_char(char c) override {
         if (in_editor) return; // Don't mess with editor
 
@@ -719,7 +720,7 @@ static bool validate_elf_header(const Elf32_Ehdr* ehdr) {
 
 
 static bool disk_has_password() {
-    if (!ahci_base || !current_directory_cluster) return false;
+    if (g_ahci_port == RAMDISK_PORT || !fs_device_available() || !current_directory_cluster) return false;
     // Probe raw — directory must be readable before unlock.
     bool was_enabled = g_fs_encryption_enabled;
     g_fs_encryption_enabled = false;
@@ -795,6 +796,7 @@ bool disk_check_password(const char* attempt) {
     return match;
 }
 bool disk_set_password(const char* password) {
+    if (g_ahci_port == RAMDISK_PORT) return false;
     if (!password || password[0] == '\0') return false;
     if (strlen(password) < 4) return false;
 
@@ -875,7 +877,9 @@ void handle_command() {
 	if (strcmp(command, "help") == 0) {
 		console_print("\nCommands: help, clear, version, time, ps, ls, edit, run, exec,\n"
 					  "  cd <dir> | cd .. | cd /   -- change directory, pwd, mkdir <name>\n"
-					  "  compile, rm, cp, mv, formatfs, chkdsk (/r /f), select_disk,\n"
+					  "  compile, rm, cp, mv, formatfs, chkdsk (/r /f), select_disk, ramdisk,\n"
+                      "  cp ram:/file disk1:/file  -- copy RAM to SATA disk port 1\n"
+                      "  cp disk1:/file ram:/file  -- copy SATA disk to RAM\n"
 					  "  setpass, removepass, unlock, busybox, pself, killelf <pid>,\n"
 					  "  psvm, killexec <pid>, killrun <pid>, aesenc, aesdec, test,\n"
 					  "  bochs <elf-file> [args]  -- run ELF in Bochs emulator window\n"
@@ -1103,14 +1107,28 @@ void handle_command() {
     else if (net_is_command(command)) {
 		net_run_command(command, args);
 	}
-	else if (strcmp(command, "select_disk") == 0) {
-        if(compiler_jobs_pending()){console_print("Wait for compiler jobs before changing disks.\n");return;}
-		g_disk_unlocked = false;
-		fs_crypto_clear();                   // wipe key on disk switch
-		cmd_list_and_select_disk(args);
-		if (disk_has_password())
-			console_print("This disk is password protected. Use: unlock <password>\n");
-	}
+	else if (strcmp(command, "select_disk") == 0 || strcmp(command, "ramdisk") == 0) {
+        const char* target = strcmp(command, "ramdisk") == 0 ? "ram" : args;
+        if (target && *target) {
+            if (compiler_jobs_pending()) { console_print("Wait for compiler jobs before changing disks.\n"); return; }
+            for (int i=0; i<wm.get_num_windows(); ++i) {
+                Window* w=wm.get_window(i);
+                if (w && !w->is_closed && w->disk_edit_active()) {
+                    console_print("Save and close open editors before changing disks.\n");
+                    return;
+                }
+            }
+            for (auto& t : g_tasks.records) {
+                if (t.pid && !t.essential && !task_terminal(t.state)) {
+                    console_print("Close running programs and tasks before changing disks.\n");
+                    return;
+                }
+            }
+        }
+        cmd_list_and_select_disk(target);
+        if (target && *target && disk_has_password() && !g_disk_unlocked)
+            console_print("This disk is password protected. Use: unlock <password>\n");
+    }
 
 	else if (strcmp(command, "unlock") == 0) {
 		if (!disk_has_password()) {
@@ -1230,6 +1248,7 @@ void handle_command() {
     }
 	
 	else if (strcmp(command, "setpass") == 0) {
+        if (g_ahci_port == RAMDISK_PORT) { console_print("Password encryption is supported on physical disks only.\n"); return; }
         if(compiler_jobs_pending()){console_print("Wait for compiler jobs before changing disk access.\n");return;}
 		// Allowed even when locked so the first password can be set,
 		// but changing an existing password requires unlock first.
@@ -1250,6 +1269,7 @@ void handle_command() {
 		}
 	}
 	else if (strcmp(command, "removepass") == 0) {
+        if (g_ahci_port == RAMDISK_PORT) { console_print("RAM disk has no password encryption.\n"); return; }
         if(compiler_jobs_pending()){console_print("Wait for compiler jobs before changing disk access.\n");return;}
 		char* pw = get_arg(args, 0);
 		if (!pw) {
@@ -1405,6 +1425,17 @@ void handle_command() {
 
         if (!src || !dest) {
             console_print("Usage: cp \"<source>\" \"<dest>\"\n");
+        } else if (strchr(src, ':') || strchr(dest, ':')) {
+            const char* failure=fat32_copy_between_volumes(src,dest);
+            if (failure) { console_print("Copy failed: "); console_print(failure); console_print("\n"); }
+            else {
+                console_print("Copied; active disk unchanged.\n");
+                wm.load_desktop_items();
+                for (int i=0;i<wm.get_num_windows();++i)
+                    if (wm.get_window(i)) wm.get_window(i)->refresh_contents();
+            }
+        } else if (!disk_access_allowed(this)) {
+            return;
         } else if (fat32_copy_file_path(src, dest) == 0) {
             console_print("Copied.\n");
         } else {
@@ -1422,6 +1453,8 @@ void handle_command() {
 
         if(!src || !dest) { 
             console_print("Usage: mv \"<source>\" \"<dest>\"\n"); 
+        } else if (strchr(src, ':') || strchr(dest, ':')) {
+            console_print("Use cp for cross-volume transfer; mv is limited to the active disk.\n");
         } else {
             if(fat32_move_file_path(src, dest) == 0) {
                 console_print("Moved.\n");

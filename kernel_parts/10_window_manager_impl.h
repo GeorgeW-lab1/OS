@@ -28,6 +28,46 @@ extern "C" void test_sink_put_line(const char* s) {
     }
 }
 
+// File clipboard carries a volume-qualified absolute path so selecting
+// another disk does not silently reinterpret the source file.
+static void set_file_clipboard(const char* path) {
+    if (!path || !*path || g_ahci_port<0 || g_ahci_port>RAMDISK_PORT) return;
+    if (g_ahci_port==RAMDISK_PORT)
+        snprintf(g_clipboard_buffer,sizeof g_clipboard_buffer,"ram:%s%s",
+                 *path=='/'?"":"/",path);
+    else snprintf(g_clipboard_buffer,sizeof g_clipboard_buffer,"disk%d:%s%s",
+                  g_ahci_port,*path=='/'?"":"/",path);
+}
+static void paste_file_clipboard(const char* folder,bool desktop) {
+    if (!g_clipboard_buffer[0]) return;
+    char target[300],prefix[16];
+    if (g_ahci_port==RAMDISK_PORT) strcpy(prefix,"ram:");
+    else snprintf(prefix,sizeof prefix,"disk%d:",g_ahci_port);
+    CopyPath src{};
+    bool same=parse_copy_path(g_clipboard_buffer,g_ahci_port,copy_default_physical(),src)
+              && src.port==g_ahci_port;
+    if (desktop && same) {
+        const char* base=strrchr(g_clipboard_buffer,'/');
+        base=base?base+1:g_clipboard_buffer;
+        snprintf(target,sizeof target,"%s/copy_of_%s",prefix,base);
+    } else {
+        size_t len=strlen(folder);
+        snprintf(target,sizeof target,"%s%s%s",prefix,folder,len&&folder[len-1]=='/'?"":"/");
+    }
+    const char* failure=fat32_copy_between_volumes(g_clipboard_buffer,target);
+    if (!failure) {
+        wm.load_desktop_items();
+        for (int i=0;i<wm.get_num_windows();++i)
+            if (wm.get_window(i)) wm.get_window(i)->refresh_contents();
+    } else {
+        // Explorer has no console: show the reason in a terminal.
+        if (wm.get_num_windows()<16) launch_new_terminal();
+        wm.print_to_focused("Paste failed: ");
+        wm.print_to_focused(failure);
+        wm.print_to_focused("\n");
+    }
+}
+
 void WindowManager::execute_context_menu_action(int item_index) {
     if (item_index < 0 || item_index >= num_context_menu_items) return;
     const char* action = context_menu_items[item_index];
@@ -44,17 +84,7 @@ void WindowManager::execute_context_menu_action(int item_index) {
         } else if (strcmp(action, "Driver Kit") == 0) {
             launch_terminal_with_command("driverkit");
         } else if (strcmp(action, "Paste") == 0) {
-            if (g_clipboard_buffer[0] != '\0') {
-                const char* src_path = g_clipboard_buffer;
-                const char* filename = strrchr(src_path, '/');
-                filename = filename ? filename + 1 : src_path;
-                
-                char new_name[32] = "copy_of_";
-                strncat(new_name, filename, 22);
-
-                fat32_copy_file(src_path, new_name);
-                load_desktop_items();
-            }
+            paste_file_clipboard("/",true);
         }
     }
     else if (current_context == CTX_ICON) {
@@ -69,7 +99,7 @@ void WindowManager::execute_context_menu_action(int item_index) {
             snprintf(command_buffer, 128, "edit \"%s\"", item.name);
             launch_terminal_with_command(command_buffer);
         } else if (strcmp(action, "Copy") == 0) {
-            strncpy(g_clipboard_buffer, item.path, 1023);
+            set_file_clipboard(item.path);
         } else if (strcmp(action, "Delete") == 0) {
             fat32_remove_file(item.path);
             load_desktop_items();
@@ -107,11 +137,10 @@ void WindowManager::execute_context_menu_action(int item_index) {
             load_desktop_items();
             needs_explorer_refresh = true;
         } else if (strcmp(action, "Copy") == 0) {
-            // Previously unimplemented: "Copy" appeared in the menu but did
-            // nothing when clicked. Store the file path in the shared
-            // clipboard buffer, same as desktop-icon Copy does.
-            strncpy(g_clipboard_buffer, filename, 1023);
-            g_clipboard_buffer[1023] = '\0';
+            set_file_clipboard(filename);
+        } else if (strcmp(action, "Paste Into Folder") == 0 ||
+                   strcmp(action, "Paste Here") == 0) {
+            paste_file_clipboard(filename,false);
         } else if (strcmp(action, "Delete") == 0) {
             // Previously unimplemented: "Delete" appeared in the menu but
             // did nothing when clicked.

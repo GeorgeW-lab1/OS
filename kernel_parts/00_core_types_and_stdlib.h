@@ -143,7 +143,7 @@ int fat32_remove_file(const char* filename);
 char* fat32_read_file_as_string(const char* filename);
 void fat32_list_files();
 typedef struct { char name[11]; uint8_t attr; uint8_t ntres; uint8_t crt_time_tenth; uint16_t crt_time, crt_date, lst_acc_date, fst_clus_hi; uint16_t wrt_time, wrt_date, fst_clus_lo; uint32_t file_size; } __attribute__((packed)) fat_dir_entry_t;
-int fat32_list_directory(const char* path, fat_dir_entry_t* buffer, int max_entries);
+int fat32_list_directory(const char* path, fat_dir_entry_t* buffer, int max_entries, char (*names)[256] = nullptr);
 int fat32_find_entry(const char* filename, fat_dir_entry_t* entry_out, uint32_t* sector_out, uint32_t* offset_out);
 int fat32_stat_file(const char* filename, uint32_t* size_out);
 bool fat32_init();

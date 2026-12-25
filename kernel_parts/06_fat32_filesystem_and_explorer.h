@@ -97,6 +97,9 @@ uint8_t lfn_checksum(const unsigned char *p_fname) {
     return sum;
 }
 
+#include "06a_ramdisk.h"
+#include "06b_volume_copy.h"
+
 static int g_ahci_port = -1; // Will store the first active port number
 static int g_selected_port = -1; // User-selected disk port (-1 = use g_ahci_port)
 static bool g_disk_unlocked = false;
@@ -108,6 +111,10 @@ typedef struct { uint8_t jmp[3]; char oem[8]; uint16_t bytes_per_sec; uint8_t se
 
 
 static uint64_t ahci_base = 0;
+static bool fs_device_available() {
+    if (g_ahci_port == RAMDISK_PORT) return g_ramdisk.data != nullptr;
+    return ahci_base && g_ahci_port >= 0 && g_ahci_port < 32;
+}
 static HBA_CMD_HEADER* cmd_list;
 static char* cmd_table_buffer;
 // FIS receive buffer. Promoted from a disk_init() local to a global so
@@ -180,81 +187,98 @@ static bool ahci_port_setup(int port_index) {
     return true;
 }
 
-void cmd_list_and_select_disk(const char* arg) {
-    // List all detected AHCI ports
-    if (!ahci_base) {
-        wm.print_to_focused("No AHCI controller found.\n");
-        return;
-    }
-
-    uint32_t ports_implemented = *(volatile uint32_t*)(ahci_base + 0x0C);
-    char msg[128];
-
-    if (!arg || arg[0] == '\0') {
-        // No argument: list available disks
-        wm.print_to_focused("Available disks:\n");
-        bool found = false;
-        for (int i = 0; i < 32; i++) {
-            if (!(ports_implemented & (1 << i))) continue;
-            HBA_PORT* port = (HBA_PORT*)(ahci_base + 0x100 + (i * 0x80));
-            uint8_t det = port->ssts & 0x0F;
-            uint8_t ipm = (port->ssts >> 8) & 0x0F;
-            if (det != 3 || ipm != 1) continue;
-
-            int active = (i == g_ahci_port) ? 1 : 0;
-            int selected = (i == g_selected_port || (g_selected_port == -1 && i == g_ahci_port)) ? 1 : 0;
-
-            snprintf(msg, 128, "  Port %d: %s%s\n",
-                     i,
-                     active  ? "[AHCI] " : "",
-                     selected ? "<-- selected" : "");
-            wm.print_to_focused(msg);
-            found = true;
-        }
-        if (!found) wm.print_to_focused("  (no drives detected)\n");
-        wm.print_to_focused("Usage: select_disk <port>\n");
-        return;
-    }
-
-    // Argument given: select that port
-    int requested = simple_atoi(arg);
-    if (!(ports_implemented & (1 << requested))) {
-        snprintf(msg, 128, "Port %d not implemented.\n", requested);
-        wm.print_to_focused(msg);
-        return;
-    }
-
-    HBA_PORT* port = (HBA_PORT*)(ahci_base + 0x100 + (requested * 0x80));
-    uint8_t det = port->ssts & 0x0F;
-    uint8_t ipm = (port->ssts >> 8) & 0x0F;
-    if (det != 3 || ipm != 1) {
-        snprintf(msg, 128, "Port %d has no active drive (det=%d ipm=%d).\n", requested, det, ipm);
-        wm.print_to_focused(msg);
-        return;
-    }
-
-    // Switch disk. Program the target port's command-list / FIS base
-    // and start its command engine BEFORE issuing any I/O to it —
-    // disk_init() only set up the port it auto-selected, so without this
-    // a switch to any other port left it uninitialised and every read
-    // or write against it stalled.
-    if (!ahci_port_setup(requested)) {
-        snprintf(msg, 128, "Port %d setup failed.\n", requested);
-        wm.print_to_focused(msg);
-        return;
+// Change the single active FAT32 volume, keeping its old mount state if
+// the requested drive cannot be mounted.
+static bool mount_disk_volume(int requested) {
+    int old_port = g_ahci_port, old_selected = g_selected_port;
+    fat32_bpb_t old_bpb = bpb;
+    uint32_t old_fat = fat_start_sector, old_data = data_start_sector;
+    uint32_t old_dir = current_directory_cluster;
+    uint64_t old_partition = g_partition_lba;
+    bool old_crypto = g_fs_encryption_enabled;
+    g_ahci_port = requested;
+    g_fs_encryption_enabled = false;
+    if (!fat32_init()) {
+        g_ahci_port = old_port;
+        g_selected_port = old_selected;
+        bpb = old_bpb;
+        fat_start_sector = old_fat;
+        data_start_sector = old_data;
+        current_directory_cluster = old_dir;
+        g_partition_lba = old_partition;
+        g_fs_encryption_enabled = old_crypto;
+        return false;
     }
     g_selected_port = requested;
-    g_ahci_port     = requested;           // redirect all I/O immediately
+    strcpy(current_directory_path, "/");
+    g_disk_unlocked = false;
+    fs_crypto_clear();
+    return true;
+}
 
-    // Re-initialise FAT32 on the new disk
-    bool ok = fat32_init();
-    snprintf(msg, 128, "Switched to disk port %d. FAT32: %s\n",
-             requested, ok ? "OK" : "not found / failed");
-    wm.print_to_focused(msg);
+void cmd_list_and_select_disk(const char* arg) {
+    uint32_t ports = ahci_base ? *(volatile uint32_t*)(ahci_base + 0x0C) : 0;
+    char msg[128];
+    if (!arg || !*arg) {
+        wm.print_to_focused("Available disks:\n");
+        if (g_ramdisk.data) {
+            snprintf(msg, sizeof msg, "  ram: %u MiB FAT32 RAM disk%s\n",
+                     g_ramdisk.sectors / 2048, g_ahci_port == RAMDISK_PORT ? " <-- selected" : "");
+            wm.print_to_focused(msg);
+        }
+        for (int i = 0; i < 32; i++) {
+            if (!(ports & (1u << i))) continue;
+            HBA_PORT* port = (HBA_PORT*)(ahci_base + 0x100 + i*0x80);
+            if ((port->ssts & 0x0F) != 3 || ((port->ssts >> 8) & 0x0F) != 1) continue;
+            snprintf(msg, sizeof msg, "  Port %d: AHCI%s\n", i,
+                     i == g_ahci_port ? " <-- selected" : "");
+            wm.print_to_focused(msg);
+        }
+        wm.print_to_focused("Usage: select_disk ram | select_disk <port>\n");
+        return;
+    }
+    int requested = -1;
+    if (!strcmp(arg, "ram") || !strcmp(arg, "ramdisk")) {
+        if (!g_ramdisk.data) {
+            wm.print_to_focused("No RAM disk boot module.\n");
+            return;
+        }
+        requested = RAMDISK_PORT;
+    } else {
+        unsigned n = 0;
+        const char* p = arg;
+        for (; *p >= '0' && *p <= '9'; ++p) {
+            n = n*10 + (*p-'0');
+            if (n >= 32) break;
+        }
+        if (*p || n >= 32 || !(ports & (1u << n))) {
+            wm.print_to_focused("Invalid or unavailable disk. Use select_disk to list.\n");
+            return;
+        }
+        requested = (int)n;
+        if (!ahci_port_setup(requested)) {
+            wm.print_to_focused("AHCI port setup failed.\n");
+            return;
+        }
+    }
+    if (requested == g_ahci_port && current_directory_cluster) {
+        wm.print_to_focused("Disk already selected.\n");
+        return;
+    }
+    if (!mount_disk_volume(requested)) {
+        wm.print_to_focused("FAT32 mount failed; previous volume retained.\n");
+        return;
+    }
+    wm.print_to_focused(requested == RAMDISK_PORT ?
+        "RAM disk selected (volatile).\n" : "AHCI disk selected.\n");
+    wm.load_desktop_items();
+    for (int i = 0; i < wm.get_num_windows(); ++i)
+        if (wm.get_window(i)) wm.get_window(i)->on_disk_changed();
+}
 
-    if (ok) wm.load_desktop_items();      // refresh desktop icons from new disk
-}int read_write_sectors(int port_num, uint64_t lba, uint16_t count,
+int read_write_sectors(int port_num, uint64_t lba, uint16_t count,
                        bool write, void* buffer) {
+    if (port_num == RAMDISK_PORT) return g_ramdisk.transfer(lba, count, write, buffer);
     if (port_num < 0 || port_num >= 32 || !ahci_base) return -1;
 
     HBA_PORT* port = (HBA_PORT*)(ahci_base + 0x100 + (port_num * 0x80));
@@ -580,7 +604,7 @@ void disk_init() {
     if (try_select(false)) return;     // fall back to anything
     wm.print_to_focused("AHCI: controller found but no active drive on any port.\n");
 }bool fat32_init() {
-    if (!ahci_base) return false;
+    if (!fs_device_available()) return false;
 
     // Boot sector is always plaintext — read it raw regardless of crypto state
     bool was_enabled = g_fs_encryption_enabled;
@@ -802,23 +826,34 @@ void fat32_get_fne_from_entry(fat_dir_entry_t* entry, char* out) {
     from_83_format(entry->name, out);
 }
 
-uint32_t read_fat_entry(uint32_t cluster) {
+uint32_t read_fat_entry(uint32_t cluster, bool* ok = nullptr) {
+    if (ok) *ok=false;
+    if (cluster>=fat32_max_clusters() || cluster/128>=bpb.fat_sz32) return FAT_END_OF_CHAIN;
     uint8_t* fat_sector = new uint8_t[SECTOR_SIZE];
     uint32_t fat_offset = cluster * 4;
 
-    read_write_sectors(g_ahci_port, fat_start_sector + (fat_offset / SECTOR_SIZE), 1, false, fat_sector);
+    if (read_write_sectors(g_ahci_port, fat_start_sector + (fat_offset / SECTOR_SIZE), 1, false, fat_sector)) {
+        delete[] fat_sector;
+        return FAT_END_OF_CHAIN;
+    }
     uint32_t value = *(uint32_t*)(fat_sector + (fat_offset % SECTOR_SIZE)) & 0x0FFFFFFF;
     delete[] fat_sector;
-    return value;
+    if (ok) *ok=true;
+    // All FAT32 end-of-chain markers are equivalent to our canonical EOC.
+    return value>=0x0ffffff8u ? FAT_END_OF_CHAIN : value;
 }
 
 bool write_fat_entry(uint32_t cluster, uint32_t value) {
+    if (cluster>=fat32_max_clusters() || cluster/128>=bpb.fat_sz32) return false;
     uint8_t* fat_sector = new uint8_t[SECTOR_SIZE];
     uint32_t fat_offset = cluster * 4;
     uint32_t fat_sector_index = fat_offset / SECTOR_SIZE;
     uint32_t sector_num = fat_start_sector + fat_sector_index;
 
-    read_write_sectors(g_ahci_port, sector_num, 1, false, fat_sector);
+    if (read_write_sectors(g_ahci_port, sector_num, 1, false, fat_sector)) {
+        delete[] fat_sector;
+        return false;
+    }
     *(uint32_t*)(fat_sector + (fat_offset % SECTOR_SIZE)) =
         (*(uint32_t*)(fat_sector + (fat_offset % SECTOR_SIZE)) & 0xF0000000) |
         (value & 0x0FFFFFFF);
@@ -854,13 +889,18 @@ uint32_t find_free_cluster() {
 
 uint32_t allocate_cluster() {
     uint32_t free_cluster = find_free_cluster();
-    if (free_cluster != 0) write_fat_entry(free_cluster, FAT_END_OF_CHAIN);
+    if (free_cluster != 0 && !write_fat_entry(free_cluster, FAT_END_OF_CHAIN)) return 0;
     return free_cluster;
 }
 
 void free_cluster_chain(uint32_t start_cluster) {
     uint32_t current = start_cluster;
-    while(current < FAT_END_OF_CHAIN) { uint32_t next = read_fat_entry(current); write_fat_entry(current, FAT_FREE_CLUSTER); current = next; }
+    const uint32_t limit=fat32_max_clusters();
+    for (uint32_t visited=0; current>=2 && current<limit && visited<limit; ++visited) {
+        uint32_t next=read_fat_entry(current);
+        if (!write_fat_entry(current,FAT_FREE_CLUSTER)) return;
+        current=next;
+    }
 }
 
 // Hinted free-cluster scan: starts from `start_from` instead of cluster 2.
@@ -957,7 +997,7 @@ uint32_t clusters_needed(uint32_t size) {
 }
 
 void fat32_list_files() {
-    if (!ahci_base || !current_directory_cluster) {
+    if (!fs_device_available() || !current_directory_cluster) {
         wm.print_to_focused("Filesystem not ready.\n");
         return;
     }
@@ -1294,10 +1334,12 @@ static int fat_write_directory_entry(uint32_t dir_cluster, const char* filename,
     {
         uint8_t* dir_buf = new uint8_t[SECTOR_SIZE];
         uint32_t cluster = dir_cluster;
-        while (!have_end && cluster >= 2 && cluster < FAT_END_OF_CHAIN) {
+        const uint32_t maxc=fat32_max_clusters();
+        uint32_t visited=0;
+        while (!have_end && cluster>=2 && cluster<maxc && visited++<maxc) {
             for (uint8_t s = 0; s < bpb.sec_per_clus && !have_end; s++) {
                 uint64_t sector_lba = cluster_to_lba(cluster) + s;
-                if (read_write_sectors(g_ahci_port, sector_lba, 1, false, dir_buf) != 0) continue;
+                if (read_write_sectors(g_ahci_port, sector_lba, 1, false, dir_buf) != 0) { delete[] dir_buf; return -1; }
 
                 int run = 0, run_start = -1;
                 for (int e = 0; e < entries_per_sector; e++) {
@@ -1321,9 +1363,14 @@ static int fat_write_directory_entry(uint32_t dir_cluster, const char* filename,
                     }
                 }
             }
-            if (!have_end) cluster = read_fat_entry(cluster);
+            if (!have_end) {
+                bool ok=false;
+                cluster=read_fat_entry(cluster,&ok);
+                if (!ok) { delete[] dir_buf; return -1; }
+            }
         }
         delete[] dir_buf;
+        if (!have_end && cluster!=FAT_END_OF_CHAIN) return -1;
     }
 
     // Strategy (a): a deleted-entry hole was big enough -- use it.
@@ -1347,9 +1394,19 @@ static int fat_write_directory_entry(uint32_t dir_cluster, const char* filename,
         if (new_cluster == 0) return -1;
         if (!fat_zero_cluster(new_cluster)) { free_cluster_chain(new_cluster); return -1; }
         uint32_t last = dir_cluster, c = dir_cluster;
-        while (c >= 2 && c < FAT_END_OF_CHAIN) { last = c; c = read_fat_entry(c); }
-        write_fat_entry(last, new_cluster);
-        write_fat_entry(new_cluster, FAT_END_OF_CHAIN);
+        for (uint32_t visits=0; c>=2 && c<fat32_max_clusters() && visits<fat32_max_clusters(); ++visits) {
+            last=c;
+            bool ok=false;
+            c=read_fat_entry(c,&ok);
+            if (!ok) { free_cluster_chain(new_cluster); return -1; }
+        }
+        if (c!=FAT_END_OF_CHAIN || !write_fat_entry(last,new_cluster)) {
+            // A disk I/O failure may have written one FAT mirror; do not
+            // free the newly linked cluster unless unlinking succeeds.
+            if (c!=FAT_END_OF_CHAIN || write_fat_entry(last,FAT_END_OF_CHAIN))
+                free_cluster_chain(new_cluster);
+            return -1;
+        }
         end_cluster          = new_cluster;
         end_entry_in_cluster = 0;
     }
@@ -1383,8 +1440,16 @@ static int fat_write_directory_entry(uint32_t dir_cluster, const char* filename,
     uint32_t new_cluster = allocate_cluster();
     if (new_cluster == 0) return -1;
     if (!fat_zero_cluster(new_cluster)) { free_cluster_chain(new_cluster); return -1; }
-    write_fat_entry(end_cluster, new_cluster);
-    write_fat_entry(new_cluster, FAT_END_OF_CHAIN);
+    bool link_ok=false;
+    uint32_t old_next=read_fat_entry(end_cluster,&link_ok);
+    if (!link_ok || old_next!=FAT_END_OF_CHAIN) {
+        free_cluster_chain(new_cluster);
+        return -1;
+    }
+    if (!write_fat_entry(end_cluster,new_cluster)) {
+        if (write_fat_entry(end_cluster,FAT_END_OF_CHAIN)) free_cluster_chain(new_cluster);
+        return -1;
+    }
 
     uint8_t* cbuf1 = new uint8_t[cluster_bytes];
     uint8_t* cbuf2 = new uint8_t[cluster_bytes];
@@ -1513,6 +1578,16 @@ char* fat32_read_file_as_string(const char* filename) {
     return nullptr;
 }
 
+static bool fat32_names_equal(const char* a, const char* b) {
+    while (*a && *b) {
+        char x=*a++, y=*b++;
+        if (x>='A' && x<='Z') x=(char)(x+32);
+        if (y>='A' && y<='Z') y=(char)(y+32);
+        if (x!=y) return false;
+    }
+    return *a==*b;
+}
+
 int fat32_find_entry(const char* filename, fat_dir_entry_t* entry_out, uint32_t* sector_out, uint32_t* offset_out) {
     char lfn_buf[256] = {0};
     uint8_t current_checksum = 0;
@@ -1553,17 +1628,20 @@ int fat32_find_entry(const char* filename, fat_dir_entry_t* entry_out, uint32_t*
                     for(int j=0; j<6; j++) extract(lfn->name2[j]);
                     for(int j=0; j<2; j++) extract(lfn->name3[j]);
 
-                    memmove(lfn_buf + k, lfn_buf, strlen(lfn_buf) + 1);
-                    memcpy(lfn_buf, name_part, k);
+                    if (strlen(lfn_buf)+k<sizeof lfn_buf) {
+                        memmove(lfn_buf + k, lfn_buf, strlen(lfn_buf) + 1);
+                        memcpy(lfn_buf, name_part, k);
+                    } else lfn_buf[0]=0;
 
                 } else if (!(entry->attr & ATTR_VOLUME_ID)) {
                     bool match = false;
                     if(lfn_buf[0] != '\0' && lfn_checksum((unsigned char*)entry->name) == current_checksum) {
-                        if(strcmp(lfn_buf, filename) == 0) match = true;
-                    } else {
+                        if(fat32_names_equal(lfn_buf, filename)) match = true;
+                    }
+                    if (!match) {
                         char sfn_name[13];
                         from_83_format(entry->name, sfn_name);
-                        if(strcmp(sfn_name, filename) == 0) match = true;
+                        if(fat32_names_equal(sfn_name, filename)) match = true;
                     }
 
                     lfn_buf[0] = '\0';
@@ -1604,12 +1682,13 @@ int fat32_find_entry_in(uint32_t dir_cluster, const char* name, fat_dir_entry_t*
     uint8_t current_checksum = 0;
     uint8_t* dir_buf = new uint8_t[SECTOR_SIZE];
     uint32_t cluster = dir_cluster;
-    while (cluster >= 2 && cluster < FAT_END_OF_CHAIN) {
+    uint32_t maxc=fat32_max_clusters(), visits=0;
+    while (cluster>=2 && cluster<maxc && visits++<maxc) {
         for (uint8_t s = 0; s < bpb.sec_per_clus; ++s) {
             uint32_t sector = cluster_to_lba(cluster) + s;
             if (read_write_sectors(g_ahci_port, sector, 1, false, dir_buf) != 0) {
                 delete[] dir_buf;
-                return -1;
+                return -2;
             }
             for (uint16_t e = 0; e < SECTOR_SIZE / sizeof(fat_dir_entry_t); ++e) {
                 fat_dir_entry_t* entry = (fat_dir_entry_t*)(dir_buf + e * sizeof(fat_dir_entry_t));
@@ -1631,16 +1710,19 @@ int fat32_find_entry_in(uint32_t dir_cluster, const char* name, fat_dir_entry_t*
                     for (int j=0; j<5; j++) extract(lfn->name1[j]);
                     for (int j=0; j<6; j++) extract(lfn->name2[j]);
                     for (int j=0; j<2; j++) extract(lfn->name3[j]);
-                    memmove(lfn_buf + k, lfn_buf, strlen(lfn_buf) + 1);
-                    memcpy(lfn_buf, name_part, k);
+                    if (strlen(lfn_buf)+k<sizeof lfn_buf) {
+                        memmove(lfn_buf + k, lfn_buf, strlen(lfn_buf) + 1);
+                        memcpy(lfn_buf, name_part, k);
+                    } else lfn_buf[0]=0;
                 } else if (!(entry->attr & ATTR_VOLUME_ID)) {
                     bool match = false;
                     if (lfn_buf[0] != '\0' && lfn_checksum((unsigned char*)entry->name) == current_checksum) {
-                        if (strcmp(lfn_buf, name) == 0) match = true;
-                    } else {
+                        if (fat32_names_equal(lfn_buf, name)) match = true;
+                    }
+                    if (!match) {
                         char sfn[13];
                         from_83_format(entry->name, sfn);
-                        if (strcmp(sfn, name) == 0) match = true;
+                        if (fat32_names_equal(sfn, name)) match = true;
                     }
                     lfn_buf[0] = '\0';
                     if (match) {
@@ -1651,10 +1733,12 @@ int fat32_find_entry_in(uint32_t dir_cluster, const char* name, fat_dir_entry_t*
                 }
             }
         }
-        cluster = read_fat_entry(cluster);
+        bool ok=false;
+        cluster=read_fat_entry(cluster,&ok);
+        if (!ok) { delete[] dir_buf; return -2; }
     }
     delete[] dir_buf;
-    return -1;
+    return cluster==FAT_END_OF_CHAIN ? -1 : -2;
 }
 
 // Reads a directory's own ".." entry (always the 2nd entry -- see
@@ -1717,7 +1801,7 @@ bool fat32_resolve_path(const char* path, uint32_t base_cluster, const char* bas
                          uint32_t* out_cluster, char* out_path, size_t out_path_size,
                          bool* out_not_a_dir = nullptr) {
     if (out_not_a_dir) *out_not_a_dir = false;
-    if (!ahci_base || !bpb.root_clus) return false;
+    if (!fs_device_available() || !bpb.root_clus) return false;
     if (!path || !*path) {
         *out_cluster = base_cluster;
         strncpy(out_path, base_path, out_path_size - 1);
@@ -1792,7 +1876,7 @@ bool fat32_resolve_path(const char* path, uint32_t base_cluster, const char* bas
 // (as a zero-length "file") rather than duplicating that code, then
 // patches the freshly-written entry's attribute/cluster in place.
 int fat32_mkdir(const char* name) {
-    if (!ahci_base || !current_directory_cluster || !name || !*name) return -1;
+    if (!fs_device_available() || !current_directory_cluster || !name || !*name) return -1;
 
     fat_dir_entry_t existing;
     if (fat32_find_entry_in(current_directory_cluster, name, &existing) == 0) return -1; // name in use
@@ -1986,8 +2070,9 @@ int fat32_stat_file(const char* filename, uint32_t* size_out) {
     return 0;
 }
 
-int fat32_list_directory(const char* path, fat_dir_entry_t* buffer, int max_entries) {
-    if (!ahci_base || !bpb.root_clus || !buffer) {
+int fat32_list_directory(const char* path, fat_dir_entry_t* buffer, int max_entries,
+                         char (*names)[256]) {
+    if (!fs_device_available() || !bpb.root_clus || !buffer) {
         return 0;
     }
 
@@ -2008,6 +2093,8 @@ int fat32_list_directory(const char* path, fat_dir_entry_t* buffer, int max_entr
     uint8_t* dir_sector_buf = new uint8_t[cluster_bytes];
 
     int count = 0;
+    char lfn_buf[256] = {0};
+    uint8_t checksum = 0;
     // Walk the full directory cluster chain (see fat32_list_files() for
     // why: entries past the first cluster used to be invisible here too,
     // which is why file explorer / desktop icon lists silently dropped
@@ -2025,11 +2112,33 @@ int fat32_list_directory(const char* path, fat_dir_entry_t* buffer, int max_entr
             fat_dir_entry_t* entry = (fat_dir_entry_t*)(dir_sector_buf + i);
 
             if (entry->name[0] == 0x00) { end_of_dir = true; break; } // End of directory
-            if ((uint8_t)entry->name[0] == DELETED_ENTRY) continue; // Skip deleted entries
-            if (entry->attr == ATTR_LONG_NAME || (entry->attr & ATTR_VOLUME_ID)) continue; // Skip LFN and Volume ID
-
-            // This is a valid file or directory, so copy it to the output buffer
+            if ((uint8_t)entry->name[0] == DELETED_ENTRY) { lfn_buf[0]=0; continue; }
+            if (entry->attr == ATTR_LONG_NAME) {
+                auto* lfn = (fat_lfn_entry_t*)entry;
+                if (lfn->order & 0x40) { lfn_buf[0]=0; checksum=lfn->checksum; }
+                char part[14]; unsigned n=0;
+                auto append = [&](uint16_t v) { if (v && v != 0xffff && n<13) part[n++]=(char)v; };
+                for (int j=0;j<5;j++) append(lfn->name1[j]);
+                for (int j=0;j<6;j++) append(lfn->name2[j]);
+                for (int j=0;j<2;j++) append(lfn->name3[j]);
+                if (strlen(lfn_buf)+n < sizeof lfn_buf) {
+                    memmove(lfn_buf+n, lfn_buf, strlen(lfn_buf)+1);
+                    memcpy(lfn_buf, part, n);
+                } else lfn_buf[0]=0;
+                continue;
+            }
+            if (entry->attr & ATTR_VOLUME_ID) { lfn_buf[0]=0; continue; }
+            if (entry->name[0]=='.' && (entry->name[1]==' ' || entry->name[1]=='.')) {
+                lfn_buf[0]=0;
+                continue;
+            }
             memcpy(&buffer[count], entry, sizeof(fat_dir_entry_t));
+            if (names) {
+                if (*lfn_buf && lfn_checksum((unsigned char*)entry->name)==checksum)
+                    strcpy(names[count], lfn_buf);
+                else from_83_format(entry->name, names[count]);
+            }
+            lfn_buf[0]=0;
             count++;
         }
 
@@ -2233,12 +2342,226 @@ static bool fat32_resolve_dest(const char* dest_path, const char* fallback_name,
     return true;
 }
 
+// A copy borrows a volume's FAT metadata temporarily, then restores the
+// previous disk, working directory and authentication state on every exit.
+struct CopyMountState {
+    int port, selected;
+    fat32_bpb_t boot;
+    uint32_t fat, data, dir;
+    uint64_t partition;
+    bool crypto, unlocked;
+    char cwd[256];
+    CopyMountState() : port(g_ahci_port), selected(g_selected_port), boot(bpb),
+        fat(fat_start_sector), data(data_start_sector), dir(current_directory_cluster),
+        partition(g_partition_lba), crypto(g_fs_encryption_enabled),
+        unlocked(g_disk_unlocked) { strcpy(cwd,current_directory_path); }
+    void restore() const {
+        g_ahci_port=port; g_selected_port=selected; bpb=boot;
+        fat_start_sector=fat; data_start_sector=data; current_directory_cluster=dir;
+        g_partition_lba=partition; g_fs_encryption_enabled=crypto;
+        g_disk_unlocked=unlocked; strcpy(current_directory_path,cwd);
+    }
+};
+struct CopyMountRestore {
+    CopyMountState original;
+    ~CopyMountRestore() { original.restore(); }
+};
+static bool copy_ata_available(int port) {
+    if (!ahci_base || port<0 || port>=32) return false;
+    if (!(*(volatile uint32_t*)(ahci_base+0x0c)&(1u<<port))) return false;
+    HBA_PORT* p=(HBA_PORT*)(ahci_base+0x100+port*0x80);
+    return (p->ssts&15)==3 && ((p->ssts>>8)&15)==1 && p->sig==0x00000101u;
+}
+static int copy_default_physical() {
+    if (copy_ata_available(g_ahci_port)) return g_ahci_port;
+    int found=-1;
+    for (int i=0;i<32;i++) if (copy_ata_available(i)) {
+        if (found>=0) return -1; // require explicit diskN when ambiguous
+        found=i;
+    }
+    return found;
+}
+static const char* copy_idle_problem() {
+    if (compiler_jobs_pending()) return "Wait for compiler jobs before cross-volume copying.";
+    for (int i=0;i<wm.get_num_windows();++i) {
+        Window* w=wm.get_window(i);
+        if (w && !w->is_closed && w->disk_edit_active())
+            return "Save and close open editors before cross-volume copying.";
+    }
+    for (auto& t:g_tasks.records)
+        if (t.pid && !t.essential && !task_terminal(t.state))
+            return "Close running programs and tasks before cross-volume copying.";
+    return nullptr;
+}
+
+// Fail closed on unsupported or suspicious BPBs and physical capacity.
+// Password-protected volumes are deliberately excluded from cross-volume
+// transfers; the legacy per-sector XOR format cannot safely mix encrypted
+// FAT metadata and ordinary FAT32 transfers.
+static const char* prepare_copy_mount(int port, const CopyMountState& original,
+                                      CopyMountState& state, CopyFatVolume& volume) {
+    original.restore();
+    if (port == original.port && original.dir) {
+        if (original.crypto || original.unlocked)
+            return "Cross-volume copy requires an unencrypted FAT32 volume.";
+    } else {
+        if (port==RAMDISK_PORT) {
+            if (!g_ramdisk.data) return "RAM disk is unavailable.";
+        } else if (!copy_ata_available(port) || !ahci_port_setup(port)) {
+            return "Physical SATA disk is unavailable.";
+        }
+        g_ahci_port=port; g_fs_encryption_enabled=false; g_disk_unlocked=false;
+        current_directory_cluster=0;
+        if (!fat32_init()) return "Could not mount FAT32 on the requested disk.";
+        strcpy(current_directory_path,"/");
+    }
+    if (port!=RAMDISK_PORT && !copy_ata_available(port)) return "Not a SATA hard disk.";
+    uint64_t capacity=0;
+    if (port==RAMDISK_PORT) capacity=g_ramdisk.sectors;
+    else if (ahci_get_disk_total_sectors(port,&capacity)!=0) return "Could not identify disk capacity.";
+    uint64_t overhead=(uint64_t)bpb.rsvd_sec_cnt+(uint64_t)bpb.num_fats*bpb.fat_sz32;
+    if (bpb.bytes_per_sec!=512 || !bpb.sec_per_clus || bpb.sec_per_clus>128 ||
+        (bpb.sec_per_clus&(bpb.sec_per_clus-1)) || !bpb.rsvd_sec_cnt || !bpb.fat_sz32 ||
+        (bpb.num_fats!=1 && bpb.num_fats!=2) || (bpb.ext_flags&0x0080) ||
+        bpb.tot_sec32<=overhead || g_partition_lba>=capacity ||
+        bpb.tot_sec32>capacity-g_partition_lba ||
+        g_partition_lba+bpb.tot_sec32>0x100000000ull ||
+        (uint64_t)fat_start_sector!=g_partition_lba+bpb.rsvd_sec_cnt ||
+        (uint64_t)data_start_sector!=g_partition_lba+overhead)
+        return "Unsupported or invalid FAT32 layout.";
+    uint32_t maxc=(uint32_t)((bpb.tot_sec32-overhead)/bpb.sec_per_clus+2);
+    if (maxc<3 || maxc>0x0ffffff0 || (uint64_t)bpb.fat_sz32*128<maxc ||
+        bpb.root_clus<2 || bpb.root_clus>=maxc)
+        return "Invalid FAT32 cluster range.";
+    g_fs_encryption_enabled=false;
+    // Probe the root, even if the original shell was in a subdirectory.
+    if (port!=RAMDISK_PORT) {
+        fat_dir_entry_t pass;
+        int pass_result=fat32_find_entry_in(bpb.root_clus,g_disk_password_file,&pass);
+        if (pass_result==0) return "Password-protected disks cannot use cross-volume copy.";
+        if (pass_result!=-1) return "Could not safely read physical disk root.";
+    }
+    state=CopyMountState();
+    volume={port,fat_start_sector,data_start_sector,bpb.fat_sz32,maxc,
+            bpb.sec_per_clus,bpb.num_fats,read_write_sectors};
+    return nullptr;
+}
+static bool valid_copy_name(const char* name) {
+    if (!name || !*name || strlen(name)>127 || !strcmp(name,".") || !strcmp(name,"..")) return false;
+    const char* bad="<>:\"/\\|?*";
+    for (const char* p=name;*p;++p)
+        if ((unsigned char)*p<32 || strchr(bad,*p)) return false;
+    size_t n=strlen(name);
+    return name[n-1]!=' ' && name[n-1]!='.';
+}
+
+// Mark cached count/next-free hints unknown so external FAT32 tools won't
+// trust a stale count after files have been added.
+static void invalidate_copy_fsinfo() {
+    if (!bpb.fs_info || bpb.fs_info>=bpb.rsvd_sec_cnt) return;
+    uint32_t positions[2]={bpb.fs_info,(uint32_t)bpb.bk_boot_sec+bpb.fs_info};
+    for (int i=0;i<2;i++) {
+        if ((i==1 && !bpb.bk_boot_sec) || positions[i]>=bpb.rsvd_sec_cnt) continue;
+        uint8_t s[512];
+        uint64_t lba=g_partition_lba+positions[i];
+        if (read_write_sectors(g_ahci_port,lba,1,false,s)) continue;
+        if (CopyFatVolume::decode(s)!=0x41615252 ||
+            CopyFatVolume::decode(s+484)!=0x61417272 ||
+            CopyFatVolume::decode(s+508)!=0xaa550000) continue;
+        memset(s+488,0xff,8);
+        read_write_sectors(g_ahci_port,lba,1,true,s);
+    }
+}
+
+// Returns a human-readable error, or nullptr on success. The original
+// volume is never deselected in the UI; the file is published only after
+// all data sectors and FAT links have been written successfully.
+static const char* fat32_copy_between_volumes(const char* source,const char* destination) {
+    if (const char* busy=copy_idle_problem()) return busy;
+    CopyMountRestore guard;
+    CopyPath src{}, dst{};
+    int physical=copy_default_physical();
+    if (!parse_copy_path(source,guard.original.port,physical,src) ||
+        !parse_copy_path(destination,guard.original.port,physical,dst))
+        return "Use ram:/path or diskN:/path (disk:/ only if unambiguous).";
+    const char* src_base=strrchr(src.path,'/');
+    const char* dst_base=strrchr(dst.path,'/');
+    if (strlen(src.path)>255 || strlen(dst.path)>255 ||
+        strlen(src_base?src_base+1:src.path)>127 ||
+        strlen(dst_base?dst_base+1:dst.path)>127)
+        return "File path or filename is too long.";
+    CopyMountState sm,dm;
+    CopyFatVolume sv{},dv{};
+    if (const char* err=prepare_copy_mount(src.port,guard.original,sm,sv)) return err;
+    char sn[128],dn[128];
+    uint32_t sd=0,dd=0;
+    fat_dir_entry_t entry;
+    if (!fat32_resolve_src(src.path,&sd,sn,sizeof sn) ||
+        fat32_find_entry_in(sd,sn,&entry)!=0 || (entry.attr&FAT_ATTR_DIRECTORY))
+        return "Source file not found (directories are not supported).";
+    if (entry.file_size && !sv.valid_cluster(((uint32_t)entry.fst_clus_hi<<16)|entry.fst_clus_lo))
+        return "Source file has an invalid cluster chain.";
+    if (src.port==dst.port) { dm=sm; dv=sv; }
+    else if (const char* err=prepare_copy_mount(dst.port,guard.original,dm,dv)) return err;
+    dm.restore();
+    if (!fat32_resolve_dest(dst.path,sn,&dd,dn,sizeof dn) || !valid_copy_name(dn))
+        return "Destination folder or filename is invalid.";
+    fat_dir_entry_t exists;
+    int dest_lookup=fat32_find_entry_in(dd,dn,&exists);
+    if (dest_lookup==0) return "Destination already exists; choose a new name.";
+    if (dest_lookup!=-1) return "Could not safely read destination directory.";
+    if (dd<2 || dd>=dv.max_cluster) return "Invalid destination directory.";
+
+    uint8_t* sbuf=(uint8_t*)kernel_alloc_nofail(sv.cluster_bytes());
+    uint8_t* dbuf=(uint8_t*)kernel_alloc_nofail(dv.cluster_bytes());
+    if (!sbuf || !dbuf) {
+        if (sbuf) kernel_free(sbuf);
+        if (dbuf) kernel_free(dbuf);
+        return "Not enough RAM for transfer buffers.";
+    }
+    uint32_t first=0;
+    CopyPayloadResult r=copy_fat_payload(sv,dv,
+        ((uint32_t)entry.fst_clus_hi<<16)|entry.fst_clus_lo,entry.file_size,sbuf,dbuf,first);
+    kernel_free(sbuf); kernel_free(dbuf);
+    if (r!=CopyPayloadResult::OK) {
+        invalidate_copy_fsinfo();
+        switch (r) {
+            case CopyPayloadResult::SourceIO: return "Source disk read failed.";
+            case CopyPayloadResult::DestinationIO: return "Destination disk write failed.";
+            case CopyPayloadResult::NoSpace: return "Destination disk is full or allocation failed.";
+            case CopyPayloadResult::CorruptSource: return "Source cluster chain is invalid.";
+            default: return "Transfer failed; cleanup could not finish. Check destination disk.";
+        }
+    }
+    if (fat_write_directory_entry(dd,dn,first,entry.file_size)!=0) {
+        // A partial directory write must never discard a chain which has
+        // already become visible. Check the actual entry before cleanup.
+        fat_dir_entry_t published;
+        int visibility=fat32_find_entry_in(dd,dn,&published);
+        bool visible=visibility==0;
+        if (visible && (((uint32_t)published.fst_clus_hi<<16)|published.fst_clus_lo)==first &&
+            published.file_size==entry.file_size) {
+            invalidate_copy_fsinfo();
+            return nullptr;
+        }
+        if (visibility==-1 && !dv.release_chain(first)) {
+            invalidate_copy_fsinfo();
+            return "Directory commit and cleanup failed; check destination disk.";
+        }
+        invalidate_copy_fsinfo();
+        return visibility==-2 ? "Directory commit uncertain; check destination disk." :
+                                "Could not commit destination directory entry.";
+    }
+    invalidate_copy_fsinfo();
+    return nullptr;
+}
+
 // Directory-aware file copy: resolves directory components on both sides
 // (see fat32_resolve_src()/fat32_resolve_dest() above) instead of only
 // ever touching current_directory_cluster. Whole directories can't be
 // copied this way, only regular files.
 int fat32_copy_file_path(const char* src_path, const char* dest_path) {
-    if (!ahci_base || !bpb.root_clus) return -1;
+    if (!fs_device_available() || !bpb.root_clus) return -1;
 
     char src_name[128];
     uint32_t src_dir_cluster;
@@ -2307,6 +2630,10 @@ int fat32_move_file_path(const char* src_path, const char* dest_path) {
 }
 
 void fat32_format() {
+    if (g_ahci_port == RAMDISK_PORT) {
+        wm.print_to_focused("RAM disk is preloaded; reboot to restore its original contents.\n");
+        return;
+    }
     if(!ahci_base) {
         wm.print_to_focused("AHCI disk not found. Cannot format.\n");
         return;
@@ -2641,7 +2968,9 @@ void fat32_format() {
 class FileExplorerWindow : public Window {
 private:
     char current_path[256];
-    fat_dir_entry_t file_list[128];
+    static constexpr int MAX_FILES = 512;
+    fat_dir_entry_t file_list[MAX_FILES];
+    char file_names[MAX_FILES][256];
     int num_files;
     int scroll_offset;
     // Row index in "display row space" (0 = the ".." row if has_parent_row,
@@ -2798,8 +3127,7 @@ private:
     void open_or_run(int idx) {
         if (idx < 0 || idx >= num_files) return;
 
-        char filename[13];
-        fat32_get_fne_from_entry(&file_list[idx], filename);
+        const char* filename = file_names[idx];
 
         if (file_list[idx].attr & FAT_ATTR_DIRECTORY) {
             navigate_into(filename);
@@ -2923,8 +3251,15 @@ public:
         clamp_scroll();
     }
 
+    void on_disk_changed() override {
+        strcpy(current_path, "/");
+        scroll_offset = 0;
+        selected_index = -1;
+        refresh_contents();
+    }
+
     void refresh_contents() override {
-        num_files = fat32_list_directory(current_path, file_list, 128);
+        num_files = fat32_list_directory(current_path, file_list, MAX_FILES, file_names);
         has_parent_row = (strcmp(current_path, "/") != 0);
         if (selected_index >= num_files + (has_parent_row ? 1 : 0)) selected_index = -1;
         // A directory change invalidates any in-flight double-click --
@@ -3009,8 +3344,7 @@ public:
             }
 
             int file_idx = row_idx - (has_parent_row ? 1 : 0);
-            char filename[13];
-            fat32_get_fne_from_entry(&file_list[file_idx], filename);
+            const char* filename = file_names[file_idx];
 
             bool is_selected = (row_idx == selected_index);
             if (is_selected) {
@@ -3025,7 +3359,16 @@ public:
             }
 
             uint32_t name_color = is_selected ? TEXT_WHITE : TEXT_BLACK;
-            draw_string(filename, la_x + 24, item_y + 5, name_color);
+            char visible_name[256];
+            int max_chars = (la_w - 28) / 8;
+            if (max_chars > 255) max_chars = 255;
+            if (max_chars > 3 && (int)strlen(filename) > max_chars) {
+                memcpy(visible_name, filename, max_chars-3);
+                memcpy(visible_name+max_chars-3, "...", 4);
+                draw_string(visible_name, la_x + 24, item_y + 5, name_color);
+            } else if (max_chars > 0) {
+                draw_string(filename, la_x + 24, item_y + 5, name_color);
+            }
         }
 
         // Scroll sidebar — always drawn so the list column width is
@@ -3064,13 +3407,15 @@ public:
         int content_y = my - (list_area_y() + LIST_TOP_PAD);
         if (content_y < 0) return;
         int row_idx = scroll_offset + (content_y / ROW_H);
-        if (row_idx >= total_rows()) return;
+        if (row_idx >= total_rows()) {
+            if (g_clipboard_buffer[0]) wm.show_paste_context_menu(mx,my,current_path);
+            return;
+        }
         if (has_parent_row && row_idx == 0) return; // ".." has no context menu
 
         int clicked_idx = row_idx - (has_parent_row ? 1 : 0);
         selected_index = row_idx;
-        char filename[13];
-        fat32_get_fne_from_entry(&file_list[clicked_idx], filename);
+        const char* filename = file_names[clicked_idx];
 
         // Tell the window manager to show the context menu for this
         // file. "Run" is offered whenever the file's contents are
@@ -3078,7 +3423,8 @@ public:
         // .obj/.OBJ.
         char full_path[256];
         full_path_for(filename, full_path, sizeof(full_path));
-        wm.show_file_context_menu(mx, my, full_path, is_elf_file(clicked_idx));
+        wm.show_file_context_menu(mx, my, full_path, is_elf_file(clicked_idx),
+                                  (file_list[clicked_idx].attr & FAT_ATTR_DIRECTORY)!=0);
     }
 
     void on_mouse_click(int mx, int my) override {

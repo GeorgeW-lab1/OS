@@ -307,7 +307,7 @@ bool check_fat_consistency(ChkdskStats& stats, bool fix) {
 }
 void chkdsk(bool fix = false, bool verbose = false) {
     // Safety check
-    if (!ahci_base || !current_directory_cluster) {
+    if (!fs_device_available() || !current_directory_cluster) {
         wm.print_to_focused("ERROR: Filesystem not initialized!");
         return;
     }

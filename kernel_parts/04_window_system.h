@@ -89,7 +89,9 @@ public:
     virtual void on_key_press(char c) = 0;
     virtual void on_mouse_click(int mx, int my) {} // New
 	virtual void on_mouse_right_click(int mx, int my) {} // ADD THIS LINE
-	virtual void refresh_contents() {} // Lets WindowManager tell a window (e.g. FileExplorerWindow) to reload its data after a filesystem-mutating context-menu action.
+	virtual bool disk_edit_active() const { return false; }
+    virtual void on_disk_changed() { refresh_contents(); }
+    virtual void refresh_contents() {} // Lets WindowManager tell a window (e.g. FileExplorerWindow) to reload its data after a filesystem-mutating context-menu action.
 
     virtual void update() = 0;
     virtual void console_print(const char* s) {}
@@ -186,16 +188,20 @@ public:
                       resizing_idx(-1),
                       num_desktop_items(0), dragging_icon_idx(-1), 
                       context_menu_active(false) {}
-    void show_file_context_menu(int mx, int my, const char* filename, bool is_executable) {
+    void show_file_context_menu(int mx, int my, const char* filename, bool is_executable, bool is_directory=false) {
 		context_menu_active = true;
 		context_menu_x = mx;
 		context_menu_y = my;
 		current_context = CTX_EXPLORER_ITEM;
 		strncpy(context_file_path, filename, 255);
         context_file_path[255] = 0; // Store the filename for the action
-		num_context_menu_items = 0;
-		
-		if (is_executable) {
+        num_context_menu_items = 0;
+        if (is_directory) {
+            if (g_clipboard_buffer[0]) context_menu_items[num_context_menu_items++] = "Paste Into Folder";
+            else context_menu_active=false;
+            return;
+        }
+        if (is_executable) {
 			context_menu_items[num_context_menu_items++] = "Run";
 		}
 		context_menu_items[num_context_menu_items++] = "Edit"; // ADDED THIS LINE
@@ -203,6 +209,15 @@ public:
 		context_menu_items[num_context_menu_items++] = "Copy";
 		context_menu_items[num_context_menu_items++] = "Delete";
 	}
+    void show_paste_context_menu(int mx,int my,const char* folder) {
+        context_menu_active=true;
+        context_menu_x=mx; context_menu_y=my;
+        current_context=CTX_EXPLORER_ITEM;
+        strncpy(context_file_path,folder,255);
+        context_file_path[255]=0;
+        num_context_menu_items=1;
+        context_menu_items[0]="Paste Here";
+    }
     // New: Load desktop items from filesystem
     // In WindowManager class
 	 void print_to_window(int idx, const char* s) {
@@ -216,6 +231,7 @@ public:
         }
     }
 void load_desktop_items() {
+    context_menu_active = false;
     num_desktop_items = 0;
 
     // Load items from the root directory
