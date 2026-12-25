@@ -18,10 +18,13 @@ bytes from the kernel; encrypted TLS records never reach the browser renderer.
   redirect. The browser now defaults scheme-less hostnames to HTTPS.
 - Received TLS records are buffered separately from the HTTP page; TCP advertises
   available space and does not ACK bytes that were not buffered.
-- TLS failure clears the returned byte count. A raw TCP close without TLS
-  close_notify is rejected, even if some servers omit that alert.
-- The 48,000-byte page limit remains; large authenticated responses are
-  deliberately marked truncated.
+- TLS failure clears the returned byte count. HTTP/1.x response framing
+  permits returning an authenticated, fully length-delimited response
+  (Content-Length or complete chunked encoding) before TLS close_notify.
+  Close-delimited responses still require TLS close_notify. Incomplete or
+  ambiguous framing fails closed (except an explicitly capped, marked prefix).
+- The browser raw network response cap is 256 KiB; large authenticated
+  responses are deliberately marked truncated.
 
 ## Build
 
@@ -80,7 +83,7 @@ make
 This is an experimental browser TLS integration, not a full modern browser
 security implementation. It does not support TLS 1.3, IPv6, IP-address
 certificate SAN validation, certificate revocation checking, certificate
-transparency, HTTP/2, cookies, scripts, CSS or modern web authentication.
+transparency, HTTP/2, cookies, a full JavaScript/DOM engine, CSS or modern web authentication.
 The minimal X.509 verifier cannot rebuild arbitrary certificate chains.
 Use the current CA bundle and a correct clock. A full OS boot and native
 network handshake remain to be verified on real/virtual hardware.

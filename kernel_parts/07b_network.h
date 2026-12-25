@@ -915,15 +915,15 @@ static int net_http_get(const char* host, uint32_t port, const char* path,
 
     static char req[640];
     char* o = req; const char* e = req + sizeof(req) - 1;
-    o = net_app(o, e, "GET "); o = net_app(o, e, path); o = net_app(o, e, " HTTP/1.0\r\nHost: "); o = net_app(o, e, host);
+    o = net_app(o, e, "GET "); o = net_app(o, e, path); o = net_app(o, e, " HTTP/1.1\r\nHost: "); o = net_app(o, e, host);
     if (port != (secure ? 443u : 80u)) {
         char nb[12]; int n = 0; uint32_t v = port;
         do { nb[n++] = (char)('0' + v % 10); v /= 10; } while (v);
         o = net_app(o, e, ":");
         while (n && o < e) *o++ = nb[--n];
     }
-    o = net_app(o, e, "\r\nUser-Agent: web.c/1.0 (tiny-os)\r\nAccept: text/html, text/plain;q=0.9, */*;q=0.1\r\n"
-                      "Accept-Encoding: identity\r\nConnection: close\r\n\r\n");
+    o = net_app(o, e, "\r\nUser-Agent: web.c/1.1 (tiny-os)\r\nAccept: text/html, text/plain;q=0.9, */*;q=0.1\r\n"
+                      "Accept-Encoding: identity\r\nAccept-Language: en\r\nConnection: close\r\n\r\n");
     if (o >= e) return KNET_ERR_ARGS;                                // path+host too long for the request buffer
 
     if (secure) {

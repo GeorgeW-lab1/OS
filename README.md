@@ -87,7 +87,7 @@ networking the guest gets 10.0.2.15 by DHCP; `ping 10.0.2.2` tests the link.
 
 ## GUI applications
 
-See [GUI_UPDATE.md](GUI_UPDATE.md). Right-click the desktop to launch the editor, browser or driver kit. `make webdisk` refreshes the applications on an existing disk. The GUI editor uses its toolbar for saving and quitting; the browser supports local HTML, HTTP, and certificate-verified TLS 1.2 HTTPS. Typing a hostname without a scheme defaults to HTTPS. Explicit HTTP remains available.
+See [GUI_UPDATE.md](GUI_UPDATE.md). Right-click the desktop to launch the editor, browser or driver kit. `make webdisk` refreshes the applications on an existing disk. The GUI editor uses its toolbar for saving and quitting; the browser supports local HTML, HTTP, and certificate-verified TLS 1.2 HTTPS. Typing a hostname without a scheme defaults to HTTPS. Explicit HTTP remains available. The browser now includes a bounded inline JavaScript subset, a direct Google HTTPS link/search field and basic GET forms. See [WEB.md](WEB.md) for support limits and tests. Live Google compatibility has not been verified.
 
 
 ## Update package

@@ -16,7 +16,7 @@ libtls-i386.a: $(BEAROBJ) $(OBJDIR)/tls_client.o $(OBJDIR)/hw_random.o $(OBJDIR)
 $(OBJDIR)/%.o: $(BEAR)/src/%.c $(wildcard $(BEAR)/inc/*.h $(BEAR)/src/*.h freestanding/*.h) Makefile
 	@mkdir -p $(@D)
 	$(CC) $(CFLAGS) -c $< -o $@
-$(OBJDIR)/tls_client.o: tls_client.c tls_client.h trust_anchors.h $(wildcard $(BEAR)/inc/*.h freestanding/*.h) Makefile
+$(OBJDIR)/tls_client.o: tls_client.c tls_client.h http_framing.h trust_anchors.h $(wildcard $(BEAR)/inc/*.h freestanding/*.h) Makefile
 	@mkdir -p $(@D)
 	$(CC) $(CFLAGS) -c $< -o $@
 $(OBJDIR)/hw_random.o: hw_random.c hw_random.h Makefile

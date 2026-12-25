@@ -50,7 +50,7 @@ with tempfile.TemporaryDirectory() as tmp:
         run("gcc",*flags,"-c","tests/tls_i386_client.c","-o",path("client.o"))
         run("gcc","-m32","-c","tests/tls_i386_start.S","-o",path("start.o"))
         run("ld","-m","elf_i386","-o",path("client"),path("start.o"),path("client.o"),path("tls.o"),"tls/libtls-i386.a")
-    def test(label,expected,host="test.local",mode="ok",tag="good",tls13=False,abrupt=False,large=False):
+    def test(label,expected,host="test.local",mode="ok",tag="good",tls13=False,abrupt=False,large=False,partial=False,chunked=False,close_delimited=False):
         server,client=socket.socketpair()
         server.settimeout(5)
         sni=[]
@@ -68,7 +68,13 @@ with tempfile.TemporaryDirectory() as tmp:
                         if not chunk: return
                         data+=chunk
                     body=b"x"*(64000 if large else 200)
-                    conn.sendall(b"HTTP/1.0 200 OK\r\nContent-Length: "+str(len(body)).encode()+b"\r\n\r\n"+body)
+                    if chunked:
+                        wire=b"HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"+format(len(body),"x").encode()+b"\r\n"+body+b"\r\n0\r\n\r\n"
+                    elif close_delimited:
+                        wire=b"HTTP/1.0 200 OK\r\n\r\n"+body
+                    else:
+                        wire=b"HTTP/1.0 200 OK\r\nContent-Length: "+str(len(body)).encode()+b"\r\n\r\n"+body
+                    conn.sendall(wire[:-10] if partial else wire)
                     if abrupt: os.close(conn.detach())
                     else: conn.unwrap().close()
             except (OSError,ssl.SSLError):
@@ -90,5 +96,10 @@ with tempfile.TemporaryDirectory() as tmp:
     test("missing hardware-clock value",13,mode="clock")
     test("missing entropy",12,mode="random")
     test("TLS 1.3-only server fails closed",10,tls13=True)
-    test("abrupt TCP EOF rejects incomplete TLS shutdown",14,abrupt=True)
+    test("complete Content-Length response does not need TLS shutdown",0,abrupt=True)
+    test("complete chunked response does not need TLS shutdown",0,abrupt=True,chunked=True)
+    test("truncated Content-Length response fails",14,abrupt=True,partial=True)
+    test("truncated chunked response fails",14,abrupt=True,partial=True,chunked=True)
+    test("close-delimited response needs TLS close_notify",14,abrupt=True,close_delimited=True)
+    test("close-delimited response with TLS close_notify",0,close_delimited=True)
     test("large authenticated response capped at 48000 bytes",0,mode="trunc",large=True)

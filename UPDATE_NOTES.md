@@ -1,3 +1,21 @@
+# Browser JavaScript / Google HTTPS update
+
+- New freestanding bounded inline JavaScript interpreter, JavaScript demo
+  page, single-field GET form controls, Google link and direct search field.
+- HTTP/1.1 GET, authenticated HTTP framing in BearSSL client, larger raw
+  response buffer and URL storage. Existing TLS verification remains enabled.
+- Fresh i386 browser ELF in `prebuilt/web` and `build/web`. Rebuild kernel
+  and disk image from sources before testing; obsolete ISO/ELF removed.
+- Host URL/JavaScript/form tests and host-native TLS fixture passed;
+  freestanding i386 TLS library and browser ELF built. Full OS boot, disk
+  refresh and live Google website not verified. Native fixture used because
+  direct i386 execution and the required system emulator are unavailable.
+- Full modern JavaScript, DOM, external scripts, CSS, cookies, Google login
+  and guaranteed live Google compatibility are outside this update.
+  See `WEB.md` for instructions and exact limitations.
+
+---
+
 # Native RTL8821CE development update
 
 The original TLS and 512,000-byte editor improvements are retained.

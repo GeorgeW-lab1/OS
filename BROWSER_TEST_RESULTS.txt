@@ -1,0 +1,15 @@
+Browser update validation (this build):
+- Bundled i386-tcc compile + GNU ld static guest link: PASS.
+- Host tests/run_web.sh: PASS (URL parsing/resolution, JavaScript expressions,
+  state/title, unsupported scripts and document reset, GET form escaping,
+  HTTPS downgrade rejection, Content-Length and chunk framing).
+- make tls-lib: PASS (freestanding i386 TLS library).
+- TLS_TEST_NATIVE=1 python3 tests/test_tls.py: PASS (15 local TLS cases;
+  trusted chain/SNI, wrong name, untrusted issuer, certificate validity,
+  clock/entropy errors, TLS version handling, complete/incomplete framed
+  replies, close-delimited clean/abrupt shutdown, bounded large response).
+- Direct i386 fixture execution: blocked (exec format error).
+- Full bootable ISO and real Google requests: NOT tested. No system QEMU,
+  GRUB, or mtools available. Rebuild using README.md and test on your host.
+- Existing main.iso and iso/boot/main.elf removed to prevent booting stale
+  kernel code. The new browser executable is in prebuilt/web and build/web.

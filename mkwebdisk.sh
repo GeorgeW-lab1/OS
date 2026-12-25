@@ -22,7 +22,7 @@ cd "$(dirname "$0")"
 IMG=${1:-disk.img}
 export MTOOLS_SKIP_CHECK=1
 
-HEADERS="drivers.h bochs_drivers.h driver.h comp.h font.h gui_scene.h gui_render.h"
+HEADERS="web_js.h drivers.h bochs_drivers.h driver.h comp.h font.h gui_scene.h gui_render.h"
 SOURCES="web.c editf.c driverkit.c gui_demo.c gfx_demo.c"
 PROGS="web editf driverkit gui_demo gfx_demo"
 

@@ -1,0 +1,17 @@
+<!doctype html><html><head><title>JavaScript test</title></head>
+<body><h1>JavaScript test</h1>
+<p>The next two lines are produced by inline scripts, not static HTML.</p>
+<script>
+const name = "RTOS++";
+let total = (6 + 4) * 3;
+document.writeln(name + " JavaScript is running.");
+document.writeln("Calculation: " + total);
+document.title = "JS test completed";
+</script>
+<script>
+total = total + 12;
+document.writeln("Shared variable: " + total);
+</script>
+<p>Expected results: 30 and 42.</p>
+<p><a href="https://www.google.com/">Open Google HTTPS</a></p>
+<p><a href="home.htm">Home</a></p></body></html>

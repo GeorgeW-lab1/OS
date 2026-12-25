@@ -1,5 +1,6 @@
 #include "tls_client.h"
 #include "bearssl.h"
+#include "http_framing.h"
 #ifndef TLS_TRUST_HEADER
 #define TLS_TRUST_HEADER "trust_anchors.h"
 #endif
@@ -47,6 +48,8 @@ int tls_get(const char *hostname, const void *request, size_t request_len,
     int rc = TLS_ERR_PROTOCOL;
     br_sslio_context io;
     unsigned n = 0;
+    http_frame frame = {0};
+    int framing = 0;
     *got = *flags = 0;
     if (!hostname || !*hostname || !request_len || !capacity || !read_cb || !write_cb)
         return TLS_ERR_PROTOCOL;
@@ -79,12 +82,17 @@ int tls_get(const char *hostname, const void *request, size_t request_len,
                 rc = tls_error(1);
                 goto done;
             }
-            if (!n) { rc = TLS_ERR_TRANSFER; goto done; }
+            if (!n || framing != 2) { rc = TLS_ERR_TRANSFER; goto done; }
             rc = TLS_OK;
             goto done;
         }
         if (r == 0) { rc = TLS_ERR_TRANSFER; goto done; }
         n += (unsigned)r;
+        framing = hf_parse(&frame, (const unsigned char *)response, n);
+        if (framing < 0) { rc = TLS_ERR_TRANSFER; goto done; }
+        /* Every byte was authenticated by BearSSL. A complete HTTP length or
+         * terminal chunk proves the message boundary independently of TCP EOF. */
+        if (framing == 1) { rc = TLS_OK; goto done; }
     }
     /* The caller accepts a deliberately bounded authenticated prefix. */
     *flags = 1; /* KNET_F_TRUNC */

@@ -4,6 +4,49 @@
 HTML/text files from the FAT32 disk, `http://` and authenticated
 `https://` pages over the kernel TCP and BearSSL TLS 1.2 stack.
 
+## JavaScript and Google HTTPS update
+
+Open `https://www.google.com/` from the browser home page or type it into the
+address bar. The home page also contains a direct Google Search field: click
+it, type a search query in the toolbar and press Enter (or Go). The browser
+sends an actual HTTPS GET to `https://www.google.com/search?q=...`; no proxy or
+HTTP fallback is used. The same single-field GET operation is available for
+ordinary HTML text/search inputs and textareas. It omits other form fields,
+hidden values, POST bodies and JavaScript handlers; it is not a complete form
+implementation.
+
+The tiny interpreter in `web_js.h` runs bounded inline classic scripts in the
+existing freestanding browser. It understands initialized var/let/const,
+existing-variable assignment, integer arithmetic (exact division only),
+strings, concatenation, parentheses, comments, document.title assignment,
+and document.write/writeln **as text**, with explicit semicolons between
+statements. It does not evaluate scripts loaded with src, modules, events,
+functions, loops, arrays, objects, floating point, or arbitrary DOM APIs.
+Unsupported syntax stops that script; earlier successful statements remain.
+The document gets fresh variables on navigation. The engine exposes no
+filesystem, network, arbitrary native code or host APIs to script content.
+Open `jstest.htm` to check output 30 and 42.
+
+Google's live pages may require cookies, dialogs, external scripts, full DOM,
+CSS, compressed assets, or capabilities not implemented here. Its basic
+HTML/search response may be usable, but full Google rendering and login are
+not supported or guaranteed. The host network must permit DNS and TCP 443,
+the RTC must be correct UTC, and QEMU must expose hardware RNG.
+
+HTTPS uses HTTP/1.1 GET with Connection: close and Accept-Encoding: identity.
+For an authenticated response with an unambiguous Content-Length or complete
+chunked framing, the TLS client can finish without relying on a server
+close_notify. Unframed responses still require clean TLS shutdown; incomplete
+framed responses are rejected unless the explicit page cap truncates them.
+Certificate verification, hostname/SNI, hardware entropy and date validation
+are unchanged.
+
+Tests: `sh tests/run_web.sh` and `TLS_TEST_NATIVE=1 python3 tests/test_tls.py`.
+The browser was cross-compiled and linked as a 32-bit ELF; the TLS i386
+archive was compiled. Host browser and local native TLS tests passed.
+Full boot, NIC integration and live Google access were not verified in the
+build environment. Rebuild the kernel and disk using the README instructions.
+
 ## Run it
 
     make BOCHS=1            # rebuild the kernel (needed: adds the network ABI)
@@ -25,7 +68,7 @@ Backspace = back, h = home, g = focus URL box, q = quit.
 
 Supported markup: h1-h6 p br hr div center blockquote pre code b i u a ul ol li
 dl/dt/dd table (flattened) img (shown as [alt]) title, entities, comments;
-script/style are skipped. Non-HTML text types (and local .txt/.c/.h) show as
+inline classic scripts use a bounded JavaScript subset; styles and external scripts are skipped. Non-HTML text types (and local .txt/.c/.h) show as
 plain monospace text. Redirects (301/302/303/307/308, up to 6), chunked
 bodies, relative links (`../`, `//host`, `?q`) are handled.
 
@@ -130,9 +173,9 @@ already ended with a newline.
 ## Limits
 
 * **HTTPS: TLS 1.2 only.** DNS hostname validation, trusted CA keys, SNI and RTC-based certificate dates are required. No TLS 1.3, IP-literal certificate validation, OCSP/CRL or HTTPS-to-HTTP automatic downgrade. See [tls/README.md](tls/README.md).
-* The desktop **freezes while a page downloads** (blocking call, TLS transfer target ~30 s plus DNS/TCP/retry overhead).
-* Pages are cut at 48000 bytes ("[page truncated]"). No images, CSS or scripts.
-* The URL and link storage is bounded (160 bytes), the mailbox host is limited to 63 characters and the path to 191.
+* The browser waits for downloads (TLS transfer target ~30 s plus DNS/TCP/retry overhead).
+* Local files are limited to 48,000 bytes. Raw network responses are limited to 256 KiB; the renderer still has a 48,000-byte visible-text pool and 3,000 layout items. No image rendering or CSS. JavaScript is a limited inline subset, not a modern web engine.
+* The URL and link storage is bounded (256 bytes), the mailbox host is limited to 63 characters and the path to 191.
 * Needs a NIC: `ifconfig` in the OS terminal must show an IP address.
 
 ## Testing notes

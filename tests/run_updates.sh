@@ -5,8 +5,7 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 gcc -O1 -fno-builtin -Wno-unused-function tests/test_editf.c -o "$tmp/test_editf"
 "$tmp/test_editf"
-gcc -O1 -fno-builtin -Wno-unused-function tests/test_web_urls.c -o "$tmp/test_web"
-"$tmp/test_web"
+sh tests/run_web.sh
 g++ -std=c++17 -O2 tests/test_wifi_probe.cpp -o "$tmp/test_wifi"
 "$tmp/test_wifi"
 sh tests/run_wifi_native.sh

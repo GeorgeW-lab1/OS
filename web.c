@@ -17,7 +17,7 @@
  *   h1..h6  p  br  hr  div  center  blockquote  pre  code/tt/kbd/samp
  *   b/strong  i/em/cite  u/ins  a href  ul/ol/li  dl/dt/dd
  *   table/tr/td/th (flattened to "a | b" rows)  img (shown as [alt])
- *   title  <!-- comments -->  <script>/<style> (skipped)
+ *   title  <!-- comments -->  inline JavaScript subset; style skipped; basic GET forms
  *   entities: &amp; &lt; &gt; &quot; &nbsp; &#NN; ... (ASCII subset)
  * Non-.htm/.html files (.txt .c .h ...) open as plain monospace text.
  *
@@ -34,16 +34,17 @@
  * when something changed (scroll, hover, navigation), so an idle page
  * costs just the toolbar redraw per frame.
  */
-#define UI_TEXTBOX_MAX 160
+#define UI_TEXTBOX_MAX 256
 #include "comp.h"
 
 /* ── limits & geometry ───────────────────────────────────────────── */
+#define NET_PAGE_MAX (256 * 1024) /* raw HTTP response incl. headers */
 #define PAGE_MAX   48000        /* largest file we can open (bytes)   */
 #define POOL_MAX   48000        /* decoded text storage (< 65536: off is u16) */
 #define ITEM_MAX   3000         /* laid-out words/rules/bullets       */
 #define LINK_MAX   96
 #define NAME_LEN   64           /* == disk_mailbox_t.name[64] (local files)   */
-#define URL_LEN    160          /* http:// URLs, link targets, history        */
+#define URL_LEN    256          /* http:// URLs, link targets, history        */
 #define HIST_MAX   8
 
 #define VIEW_Y     19
@@ -82,11 +83,17 @@ typedef struct {
 } wb_item_t;
 
 /* ── storage ─────────────────────────────────────────────────────── */
-static char       s_page[PAGE_MAX + 1];
+static char       s_page[NET_PAGE_MAX + 1];
 static char       s_pool[POOL_MAX];
 static wb_item_t  s_items[ITEM_MAX];
 static char       s_links[LINK_MAX][URL_LEN];
 static char       s_title[40];
+/* Form controls use the existing link hit-test, but are not URLs. Clicking
+ * a field opens the toolbar editor; Enter submits one URL-encoded GET field. */
+static char s_field[LINK_MAX][32];
+static char s_field_value[LINK_MAX][96];
+static char L_form_action[URL_LEN];
+static int L_form_active, s_form_edit = -1;
 static char       s_cur[URL_LEN];              /* page now on screen (file name or URL) */
 static char       s_hist[HIST_MAX][URL_LEN];
 static char       s_status[48];
@@ -166,7 +173,7 @@ static void lay_reset(void)
     L_bold = 0; L_ital = 0; L_ul = 0; L_code = 0; L_pre = 0; L_pre_first = 0;
     L_center = 0; L_quote = 0; L_dim = 0;
     L_scale = 1; L_link = -1; L_title = 0; L_skip = 0; L_dd = 0; L_cell = 0;
-    L_ldepth = 0; L_hcol = 0; wn = 0;
+    L_ldepth = 0; L_hcol = 0; wn = 0; L_form_active = 0; s_form_edit = -1;
 }
 
 static unsigned int cur_color(void)
@@ -305,6 +312,8 @@ static void text_char(int c)
     W[wn++] = (char)c;
 }
 
+#include "web_js.h"
+
 /* ── entities ────────────────────────────────────────────────────── */
 static const char* ent_names[] = { "amp", "lt", "gt", "quot", "apos", "nbsp", "copy", "reg",
     "mdash", "ndash", "hellip", "bull", "laquo", "raquo", "middot", "rarr", "larr", "trade", 0 };
@@ -372,13 +381,53 @@ static int get_attr(const char* a, int n, const char* want, char* out, int max)
         }
         if (k > 0 && w_eq(nm, want)) {
             int len = ve - vs, j;
-            if (len > max - 1) len = max - 1;
+            if (len > max - 1) { out[0] = 0; return -1; }
             for (j = 0; j < len; j++) out[j] = a[vs + j];
             out[len] = 0;
             return 1;
         }
     }
     return 0;
+}
+
+/* Attribute URLs frequently contain &amp; or numeric entities. */
+static void attr_decode(char* s)
+{
+    int i=0, w=0, n=w_len(s);
+    while(i<n){
+        if(s[i]=='&'){
+            int adv=0; char one[2]; const char* e=decode_entity(s+i,n-i,&adv,one);
+            if(e){while(*e)s[w++]=*e++;i+=adv;continue;}
+        }
+        s[w++]=s[i++];
+    }
+    s[w]=0;
+}
+static int link_add(const char* target, const char* field, const char* value)
+{
+    int k=s_link_n;
+    if(k>=LINK_MAX)return -1;
+    w_cpy(s_links[k],target,URL_LEN);
+    w_cpy(s_field[k],field,sizeof s_field[k]);
+    w_cpy(s_field_value[k],value,sizeof s_field_value[k]);
+    return s_link_n++;
+}
+static void form_field(const char* a,int an,int textarea)
+{
+    char name[32],type[24],value[96]; int old,link; const char* p;
+    if(!L_form_active || get_attr(a,an,"name",name,sizeof name)!=1 || !name[0])return;
+    if(get_attr(a,an,"disabled",type,sizeof type))return;
+    type[0]=0; if(get_attr(a,an,"type",type,sizeof type)<0)return;
+    if(!textarea && type[0] && !(w_len(type)==4&&w_starts_ci(type,"text")) && !(w_len(type)==6&&w_starts_ci(type,"search")))return;
+    if(!textarea && get_attr(a,an,"value",value,sizeof value)!=1)value[0]=0;
+    if(textarea)value[0]=0;
+    attr_decode(name);attr_decode(value);
+    link=link_add(L_form_action,name,value);
+    if(link<0)return;
+    old=L_link;lay_block(2);L_link=link;
+    p=value[0]?value:"Enter search/text";
+    text_char('[');while(*p)text_char((unsigned char)*p++);text_char(']');
+    flush_text();lay_br();L_link=old;
 }
 
 /* ── list marker ─────────────────────────────────────────────────── */
@@ -428,9 +477,24 @@ static void do_tag(const char* t, int n)
     }
     else if (w_eq(nm, "p"))          lay_block(6);
     else if (w_eq(nm, "div") || w_eq(nm, "section") || w_eq(nm, "article") || w_eq(nm, "header") ||
-             w_eq(nm, "footer") || w_eq(nm, "nav") || w_eq(nm, "main") || w_eq(nm, "form") ||
+             w_eq(nm, "footer") || w_eq(nm, "nav") || w_eq(nm, "main") ||
              w_eq(nm, "address") || w_eq(nm, "figure") || w_eq(nm, "tbody") || w_eq(nm, "thead"))
         lay_block(0);
+    else if (w_eq(nm, "form")) {
+        char method[16]; lay_block(0); L_form_active=0;
+        if(open){
+            int mr,ar;
+            method[0]=0;mr=get_attr(a,an,"method",method,sizeof method);
+            L_form_action[0]=0;ar=get_attr(a,an,"action",L_form_action,sizeof L_form_action);
+            attr_decode(L_form_action);
+            L_form_active=mr>=0&&ar>=0&&(!method[0]||(w_len(method)==3&&w_starts_ci(method,"get"))) &&
+                          (w_starts_ci(s_cur,"https://")||w_starts_ci(s_cur,"http://")||
+                           w_starts_ci(L_form_action,"https://")||w_starts_ci(L_form_action,"http://"));
+        }
+    }
+    else if (w_eq(nm,"input") || w_eq(nm,"textarea")) {
+        if(open)form_field(a,an,w_eq(nm,"textarea"));
+    }
     else if (w_eq(nm, "br"))         { if (open) lay_br(); }
     else if (w_eq(nm, "hr"))         { if (open) { lay_block(3); add_item(0, IT_HR, "", 0); lay_block(4); } }
     else if (w_eq(nm, "b") || w_eq(nm, "strong")) { if (open) L_bold++; else if (L_bold > 0) L_bold--; }
@@ -442,9 +506,8 @@ static void do_tag(const char* t, int n)
         { if (open) L_code++; else if (L_code > 0) L_code--; }
     else if (w_eq(nm, "a")) {
         if (open) {
-            if (get_attr(a, an, "href", buf, URL_LEN) && s_link_n < LINK_MAX) {
-                w_cpy(s_links[s_link_n], buf, URL_LEN);
-                L_link = s_link_n++;
+            if (get_attr(a, an, "href", buf, URL_LEN)==1 && s_link_n < LINK_MAX) {
+                attr_decode(buf); L_link = link_add(buf,"","");
             }
         } else L_link = -1;
     }
@@ -519,13 +582,13 @@ static void do_tag(const char* t, int n)
 }
 
 /* find "</name" (case-insensitive) at or after i; return index just past its '>' */
-static int skip_to_close(const char* s, int n, int i, const char* name)
+static int raw_close(const char* s, int n, int i, const char* name)
 {
     int nl = w_len(name);
     while (i + 2 + nl < n) {
-        if (s[i] == '<' && s[i + 1] == '/' && w_starts_ci(s + i + 2, name)) {
-            while (i < n && s[i] != '>') i++;
-            return i + 1;
+        if (s[i] == '<' && s[i + 1] == '/' && w_starts_ci(s + i + 2, name) &&
+            (s[i+2+nl]=='>' || w_is_ws(s[i+2+nl]))) {
+            return i;
         }
         i++;
     }
@@ -553,12 +616,24 @@ static void parse_html(const char* s, int n)
                     else if (s[j] == '>') break;
                     j++;
                 }
+                if(j>=n) break;
                 if (d != '!' && d != '?') do_tag(s + i + 1, j - (i + 1));
-                i = j + 1;
                 if (L_skip) {
-                    i = skip_to_close(s, n, i, (L_skip == 2) ? "style" : "script");
-                    L_skip = 0;
-                }
+                    int start=j+1, end=raw_close(s,n,start,L_skip==2?"style":"script");
+                    int close=end;
+                    while(close<n&&s[close]!='>')++close;
+                    if(L_skip==1 && close<n){
+                        char type[64], ext[URL_LEN]; int a=i+1;
+                        while(a<j&&!w_is_ws(s[a])&&s[a]!='/')++a;
+                        int tr;
+                        type[0]=0;
+                        tr=get_attr(s+a,j-a,"type",type,sizeof type);
+                        if(tr>=0 && get_attr(s+a,j-a,"src",ext,sizeof ext)==0 &&
+                           (!type[0]||w_eq(type,"text/javascript")||w_eq(type,"application/javascript")) &&
+                           js_ok+js_bad<24) js_run(s+start,end-start);
+                    }
+                    i=close<n?close+1:n; L_skip=0;
+                } else i=j+1;
                 continue;
             }
         } else if (c == '&') {
@@ -665,7 +740,11 @@ static void draw_status(void)
     char b[44];
     ui_fill_rect(0, STATUS_Y, 320, 12, UI_COLOR_PANEL);
     ui_fill_rect(0, STATUS_Y, 320, 1, UI_COLOR_BORDER);
-    if (s_hover >= 0) { w_cpy(b, "-> ", 44); w_cat(b, s_links[s_hover], 40); }
+    if (s_form_edit>=0) w_cpy(b,"Type field value; Enter to submit",44);
+    else if (s_hover >= 0) {
+        if(s_field[s_hover][0])w_cpy(b,"Click to edit and submit GET field",44);
+        else {w_cpy(b, "-> ", 44); w_cat(b, s_links[s_hover], 40);}
+    }
     else w_cpy(b, s_status, 44);
     ui_draw_text(2, STATUS_Y + 2, b, s_hover >= 0 ? UI_COLOR_ACCENT : UI_COLOR_TEXT_DIM);
 }
@@ -693,12 +772,14 @@ static void set_status(const char* name)
     w_itoa(s_bytes, nb);
     w_cat(s_status, nb, 48);
     w_cat(s_status, "b", 48);
+    if(js_bad)w_cat(s_status," JS partial",48);
+    else if(js_ok)w_cat(s_status," JS",48);
 }
 
 static void render(const char* src, int n, int plain, const char* name)
 {
     int max;
-    lay_reset();
+    lay_reset(); js_reset();
     if (plain) parse_plain(src, n); else parse_html(src, n);
     flush_text();
     lay_flush();
@@ -875,7 +956,7 @@ static int hdr_get(const char* h, int hlen, const char* name, char* out, int max
             while (v < le && (h[v] == ' ' || h[v] == '\t')) v++;
             while (v < le && h[v] != '\r' && k < max - 1) out[k++] = h[v++];
             out[k] = 0;
-            return 1;
+            return (v < le && h[v]!='\r') ? -1 : 1;
         }
         i = le + 1;
     }
@@ -945,8 +1026,8 @@ static void nav_net(const char* url_in, int push)
         if (parse_url(url, host, &port, path) != 0) { show_error("Bad address", "Could not understand this URL:", url); return; }
 
         show_loading(host);
-        rc = secure ? knet_https_get(host, port, path, s_page, PAGE_MAX, &got, &flags)
-                    : knet_http_get(host, port, path, s_page, PAGE_MAX, &got, &flags);
+        rc = secure ? knet_https_get(host, port, path, s_page, NET_PAGE_MAX, &got, &flags)
+                    : knet_http_get(host, port, path, s_page, NET_PAGE_MAX, &got, &flags);
         if (rc != KNET_OK) {
             const char* why =
                 rc == KNET_ERR_NONIC   ? "No network card or IP address. Start QEMU with -nic user,model=e1000" :
@@ -964,8 +1045,9 @@ static void nav_net(const char* url_in, int push)
             show_error("Cannot load page", why, url);
             return;
         }
+        if(got>NET_PAGE_MAX){show_error("Invalid response","Response exceeds browser buffer.",url);return;}
         s_page[got] = 0;
-        trunc = (flags & KNET_F_TRUNC) != 0;
+        trunc = (flags & (KNET_F_TRUNC|KNET_F_TIMEOUT)) != 0;
 
         /* split headers / body */
         for (i = 0; i + 1 < (int)got; i++) {
@@ -989,6 +1071,9 @@ static void nav_net(const char* url_in, int push)
 
         if ((code == 301 || code == 302 || code == 303 || code == 307 || code == 308) &&
             hdr_get(s_page, hl, "location", loc, URL_LEN)) {
+            if(hdr_get(s_page,hl,"location",loc,URL_LEN)!=1){
+                show_error("Redirect too long","The redirect exceeds the URL buffer.",url);return;
+            }
             if (has_scheme(loc) && !is_http(loc) && !is_https(loc)) {
                 show_error("Unsupported redirect", "Only HTTP and HTTPS redirects are supported.", url);
                 return;
@@ -1006,7 +1091,10 @@ static void nav_net(const char* url_in, int push)
         /* read what we need from the headers BEFORE the body overwrites them */
         ctype[0] = 0;
         hdr_get(s_page, hl, "content-type", ctype, sizeof ctype);
-        chunked = hdr_get(s_page, hl, "transfer-encoding", tmp, URL_LEN) && w_starts_ci(tmp, "chunked");
+        chunked = hdr_get(s_page, hl, "transfer-encoding", tmp, URL_LEN)==1 && w_starts_ci(tmp, "chunked");
+        if(hdr_get(s_page,hl,"content-encoding",tmp,URL_LEN) && !w_eq(tmp,"identity")){
+            show_error("Unsupported encoding","Server sent a compressed response. This browser requests identity encoding.",url);return;
+        }
 
         blen = (int)got - hend;
         for (i = 0; i < blen; i++) s_page[i] = s_page[hend + i];
@@ -1038,7 +1126,7 @@ static void nav_net(const char* url_in, int push)
 
         w_cpy(s_cur, url, URL_LEN);
         set_url_box(url);
-        render(s_page, blen, plain, url + 7);
+        render(s_page, blen, plain, host);
         if (trunc) s_truncated = 1;
         return;
     }
@@ -1113,6 +1201,53 @@ static void nav_to(const char* url_in, int push, int rel)
     if (is_http(u) || is_https(u)) { nav_net(u, push); return; }
     if (has_scheme(u)) { show_error("Unsupported address", "Only HTTP, HTTPS and disk files can be opened:", u); return; }
     nav_file(u, push);
+}
+
+/* Percent-encode user input (application/x-www-form-urlencoded). */
+static int form_encode(char* dst,int cap,const char* val)
+{
+    const char hex[]="0123456789ABCDEF"; int n=w_len(dst);
+    while(*val){
+        unsigned char c=(unsigned char)*val++;
+        if(w_is_alpha(c)||js_digit(c)||c=='-'||c=='_'||c=='.'||c=='*'||c==' '){
+            if(n+1>=cap)return 0;
+            dst[n++]=c==' '?'+':(char)c;
+        }else{
+            if(n+3>=cap)return 0;
+            dst[n++]='%';dst[n++]=hex[c>>4];dst[n++]=hex[c&15];
+        }
+        dst[n]=0;
+    }
+    return 1;
+}
+static int form_url(const char* base,const char* action,const char* field,const char* value,char* result)
+{
+    char host[64],path[192];unsigned port;int i;
+    if(!field[0]||(has_scheme(action)&&!is_https(action)&&!is_http(action)))return 0;
+    if(w_len(action)>=URL_LEN-1 || w_len(base)>=URL_LEN-1)return 0;
+    if(!action[0])w_cpy(result,base,URL_LEN);else resolve_url(base,action,result);
+    if(w_len(result)>=URL_LEN-1 || (!is_http(result)&&!is_https(result)))return 0;
+    if(is_https(base)&&!is_https(result))return 0;
+    for(i=0;result[i]&&result[i]!='?'&&result[i]!='#';++i){}
+    result[i]=0;canon_url(result);
+    if(w_len(result)+2>=URL_LEN)return 0;
+    w_cat(result,"?",URL_LEN);
+    if(!form_encode(result,URL_LEN,field)||w_len(result)+2>=URL_LEN)return 0;
+    w_cat(result,"=",URL_LEN);
+    return form_encode(result,URL_LEN,value)&&parse_url(result,host,&port,path)==0;
+}
+static void form_submit(void)
+{
+    char u[URL_LEN];int k=s_form_edit;
+    s_form_edit=-1;s_url.focused=0;
+    if(k<0||k>=s_link_n||!form_url(s_cur,s_links[k],s_field[k],s_url.buf,u)){
+        set_url_box(s_cur);w_cpy(s_status,"Unsupported form or input too long",48);s_dirty=1;return;
+    }
+    nav_to(u,1,0);
+}
+static void form_begin(int k)
+{
+    s_form_edit=k;set_url_box(s_field_value[k]);s_url.focused=1;s_dirty=1;
 }
 
 static void nav_back(void)
@@ -1193,6 +1328,7 @@ void _start(void)
         for (ki = 0; ki < nk; ki++) {
             int k = keys[ki];
             if (s_url.focused) {
+                if(k==27){s_url.focused=0;s_form_edit=-1;set_url_box(s_cur);s_dirty=1;continue;}
                 if (k == '\n' || k == '\r') go = 1;
                 ui_textbox_key(&s_url, k);       /* Enter also releases focus */
                 s_tb_dirty = 1;
@@ -1221,7 +1357,7 @@ void _start(void)
         sig = hb | (hh << 1) | (hg << 2) | ((f.mouse.left_down && (hb || hh || hg)) ? 8 : 0);
         sig |= btn_hot(&f, &b_quit) ? 16 : 0;
         if (sig != s_tb_sig) { s_tb_sig = sig; s_tb_dirty = 1; }
-        if (was_focus && !s_url.focused && !go) set_url_box(s_cur);              /* abandoned edit */
+        if (was_focus && !s_url.focused && !go) {s_form_edit=-1;set_url_box(s_cur);s_dirty=1;}              /* abandoned edit */
 
         ui_scrollbar_update(&f, &s_bar);
         if (s_bar.value != old_scroll || s_bar.dragging != old_drag) s_dirty = 1;
@@ -1238,10 +1374,14 @@ void _start(void)
 
         /* actions */
         if (quit) break;
-        if (go)                    nav_to(s_url.buf, 1, 0);
+        if (go && s_form_edit>=0)  form_submit();
+        else if (go)               nav_to(s_url.buf, 1, 0);
         else if (home)             nav_to("home.htm", 1, 0);
         else if (back)             nav_back();
-        else if (clicked_link >= 0) nav_to(s_links[clicked_link], 1, 1);
+        else if (clicked_link >= 0) {
+            if(s_field[clicked_link][0])form_begin(clicked_link);
+            else nav_to(s_links[clicked_link], 1, 1);
+        }
 
         if (s_tb_dirty || s_dirty) {
             if (s_tb_dirty) { draw_toolbar(&f); s_tb_dirty = 0; }
